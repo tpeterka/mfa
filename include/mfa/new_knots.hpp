@@ -18,6 +18,8 @@
 #include    <vector>
 #include    <set>
 #include    <iostream>
+#include    <atomic>
+#include    <mutex>
 
 typedef Eigen::MatrixXf MatrixXf;
 typedef Eigen::MatrixXi MatrixXi;
@@ -25,6 +27,12 @@ typedef Eigen::VectorXf VectorXf;
 typedef Eigen::VectorXi VectorXi;
 
 using namespace std;
+
+// return codes for splitting a knot span in one dimension
+#define MFA_SPLIT_NEW       0       // span can be split by inserting a new knot
+#define MFA_SPLIT_EXISTING  1       // span is already split by an existing (deeper level) knot
+#define MFA_SPLIT_FEW_PTS   2       // invalid: span has fewer than 2 input points
+#define MFA_SPLIT_EMPTY     3       // invalid: split would leave an empty span
 
 namespace mfa
 {
@@ -367,6 +375,65 @@ namespace mfa
 
             VolIterator dom_iter(input.ndom_pts());                       // iterator over input domain points
 
+            // bad spans that cannot be split in any dimension (already at input point resolution)
+            // these errors are dropped from further refinement and are reported in a warning
+            std::atomic<size_t> ndropped(0);                            // number of dropped spans
+            std::mutex          dropped_mutex;
+            T                   max_dropped_err = 0.0;                  // max normalized error in a dropped span
+            auto record_dropped = [&](T err_)
+            {
+                ndropped++;
+                std::lock_guard<std::mutex> lock(dropped_mutex);
+                max_dropped_err = std::max(max_dropped_err, err_);
+            };
+
+#ifdef MFA_DEBUG_ADAPTIVE
+            // debug counters for diagnosing why errors are not refined
+            std::atomic<size_t> dbg_nspans(0);                          // spans checked
+            std::atomic<size_t> dbg_nbad(0);                            // spans with error > err_limit
+            std::atomic<size_t> dbg_nsplit(0);                          // bad spans that were split
+            std::atomic<size_t> dbg_nrefused(0);                        // bad spans refused (not split)
+            std::atomic<size_t> dbg_ncodes[2][4];                       // [dim][code] for refused spans (dom_dim <= 2 only)
+            std::atomic<size_t> dbg_nsplittable_other(0);               // refused, but at least one dim was splittable
+            for (auto a = 0; a < 2; a++) for (auto b = 0; b < 4; b++) dbg_ncodes[a][b] = 0;
+            std::mutex          dbg_mutex;
+            T                   dbg_max_refused_err = 0.0;              // max error in a refused span
+            vector<KnotIdx>     dbg_worst_span(dom_dim);                // global knot idx of worst refused span
+            vector<size_t>      dbg_worst_npts(dom_dim);                // input points per dim in worst refused span
+            TensorIdx           dbg_worst_tidx = 0;
+            auto dbg_record = [&](const VectorXi& span_ijk_, TensorProduct<T>& t_, TensorIdx tidx_, T err_)
+            {
+                dbg_nbad++;
+                dbg_nrefused++;
+                vector<KnotIdx> nki(dom_dim);
+                vector<T>       nkv(dom_dim);
+                bool any_ok = false;
+                for (auto j = 0; j < dom_dim; j++)
+                {
+                    int code = split_span_dim(j, span_ijk_, t_, nki, nkv);
+                    if (j < 2)
+                        dbg_ncodes[j][code]++;
+                    if (code < MFA_SPLIT_FEW_PTS)
+                        any_ok = true;
+                }
+                if (any_ok)
+                    dbg_nsplittable_other++;
+                std::lock_guard<std::mutex> lock(dbg_mutex);
+                if (err_ > dbg_max_refused_err)
+                {
+                    dbg_max_refused_err = err_;
+                    dbg_worst_tidx      = tidx_;
+                    for (auto j = 0; j < dom_dim; j++)
+                    {
+                        KnotIdx k0 = t_.knot_idxs[j][span_ijk_(j)];
+                        KnotIdx k1 = t_.knot_idxs[j][span_ijk_(j) + 1];
+                        dbg_worst_span[j] = k0;
+                        dbg_worst_npts[j] = all_knot_param_idxs[j][k1] - all_knot_param_idxs[j][k0];
+                    }
+                }
+            };
+#endif
+
             for (auto tidx = 0; tidx < tensor_prods.size(); tidx++)     // for all tensors
             {
                 TensorProduct<T>& t = tensor_prods[tidx];
@@ -463,6 +530,9 @@ namespace mfa
                             continue;
 
                         VolIterator param_iter(sub_npts, sub_starts, all_npts);
+#ifdef MFA_DEBUG_ADAPTIVE
+                        dbg_nspans++;
+#endif
 
                         // iterate over input domain points
                         while (!param_iter.done())
@@ -511,6 +581,17 @@ namespace mfa
                                     }
                                     thread_parent_tensor_idxs.local().push_back(tidx);
                                     retval      = false;
+#ifdef MFA_DEBUG_ADAPTIVE
+                                    dbg_nbad++;
+                                    dbg_nsplit++;
+#endif
+                                }
+                                else
+                                {
+                                    record_dropped(max_norm_err);
+#ifdef MFA_DEBUG_ADAPTIVE
+                                    dbg_record(span_ijk, t, tidx, max_norm_err);
+#endif
                                 }
                                 break;
                             }
@@ -609,6 +690,9 @@ namespace mfa
                     }
 
                     VolIterator param_iter(sub_npts, sub_starts, all_npts);
+#ifdef MFA_DEBUG_ADAPTIVE
+                        dbg_nspans++;
+#endif
 
                     // iterate over input domain points
                     while (!param_iter.done())
@@ -657,6 +741,17 @@ namespace mfa
                                 }
                                 parent_tensor_idxs.push_back(tidx);
                                 retval      = false;
+#ifdef MFA_DEBUG_ADAPTIVE
+                                dbg_nbad++;
+                                dbg_nsplit++;
+#endif
+                            }
+                            else
+                            {
+                                record_dropped(max_norm_err);
+#ifdef MFA_DEBUG_ADAPTIVE
+                                dbg_record(span_ijk, t, tidx, max_norm_err);
+#endif
                             }
                             break;
                         }
@@ -672,13 +767,36 @@ namespace mfa
                 t.done = true;
             }   // for all tensors
 
+            if (ndropped.load())
+            {
+                fmt::print(stderr, "WARNING: AllErrorSpans level {}: {} knot spans with error > limit {:.3e} cannot be split further "
+                        "(already at input point resolution) and are dropped from refinement\n",
+                        parent_level, ndropped.load(), err_limit);
+                fmt::print(stderr, "         max normalized error in dropped spans = {:.4e}\n", max_dropped_err);
+            }
+
+#ifdef MFA_DEBUG_ADAPTIVE
+            fmt::print(stderr, "\n[DEBUG_ADAPTIVE] AllErrorSpans level {}: spans checked {} bad {} split {} refused {} "
+                    "(refused but splittable in some dim: {})\n",
+                    parent_level, dbg_nspans.load(), dbg_nbad.load(), dbg_nsplit.load(), dbg_nrefused.load(),
+                    dbg_nsplittable_other.load());
+            for (auto j = 0; j < std::min((int)dom_dim, 2); j++)
+                fmt::print(stderr, "[DEBUG_ADAPTIVE]   refused dim {}: new {} existing {} few_pts {} empty {}\n", j,
+                        dbg_ncodes[j][MFA_SPLIT_NEW].load(), dbg_ncodes[j][MFA_SPLIT_EXISTING].load(),
+                        dbg_ncodes[j][MFA_SPLIT_FEW_PTS].load(), dbg_ncodes[j][MFA_SPLIT_EMPTY].load());
+            fmt::print(stderr, "[DEBUG_ADAPTIVE]   checked max norm err {:.4e}; max refused err {:.4e} in tensor {} span knot idx [{}] npts [{}]\n",
+                    error_stats.max_norm_err, dbg_max_refused_err, dbg_worst_tidx,
+                    fmt::join(dbg_worst_span, ","), fmt::join(dbg_worst_npts, ","));
+#endif
+
             return retval;
         }
 
-        // checks whether knot span can be split (input point exists in resulting split) in all dimensions
+        // checks whether knot span can be split (input point exists in resulting split)
         // knot span is the span in the local tensor knot_idxs, not the global all_knot_idxs
-        // return false if there is an empty invalid split in any dim
-        // returns true if there is a nonempty valid split in all dims
+        // by default, splits per dimension: returns true if the span can be split in at least one dim;
+        // dims that cannot be split keep the existing knot at the span start
+        // with MFA_SPLIT_ALL_DIMS_ONLY defined, returns true only if the span can be split in all dims
         // new_knot_idx and new_knot_val allocated by caller, size not checked here
         bool valid_split_span_local_all_dims(
                 VectorXi&               span,           // indices of (local) knot span in all dims
@@ -686,16 +804,74 @@ namespace mfa
                 vector<KnotIdx>&        new_knot_idx,   // (output) index of new knot in all dims of all_knots
                 vector<T>&              new_knot_val)   // (output) value of new knot in all dims
         {
+#ifdef MFA_SPLIT_ALL_DIMS_ONLY
+            // original behavior: refuse the split if any dimension cannot be split
+            for (auto k = 0; k < dom_dim; k++)
+            {
+                if (split_span_dim(k, span, t, new_knot_idx, new_knot_val) >= MFA_SPLIT_FEW_PTS)
+                    return false;
+            }
+            return true;
+#else
+            // split the dimensions that can be split; in dimensions that cannot be split
+            // (e.g., already at the resolution of the input points), keep the existing knot at the span start
+            // (split_span_dim sets new_knot_idx, new_knot_val to the span start in that case)
+            bool any_valid = false;
+            for (auto k = 0; k < dom_dim; k++)
+            {
+                if (split_span_dim(k, span, t, new_knot_idx, new_knot_val) < MFA_SPLIT_FEW_PTS)
+                    any_valid = true;
+            }
+#ifdef MFA_SPLIT_NEIGHBOR
+            // if no dimension of the span can be split (span already at the resolution of the input points),
+            // split the nearest neighboring span in the same tensor within the support of the basis functions (p spans)
+            // that can be split, so that more degrees of freedom are added near the error
+            if (!any_valid)
+            {
+                VectorXi nbr = span;
+                for (auto k = 0; k < dom_dim; k++)
+                {
+                    for (int d = 1; d <= mfa_data.p(k) && !any_valid; d++)
+                    {
+                        for (int sgn = -1; sgn <= 1 && !any_valid; sgn += 2)
+                        {
+                            int s = span(k) + sgn * d;
+                            if (s < 0 || s + 1 >= t.knot_idxs[k].size())
+                                continue;
+                            nbr(k) = s;
+                            if (split_span_dim(k, nbr, t, new_knot_idx, new_knot_val) < MFA_SPLIT_FEW_PTS)
+                                any_valid = true;
+                        }
+                    }
+                    if (!any_valid)                                 // restore this dim and try the next one
+                    {
+                        nbr(k) = span(k);
+                        split_span_dim(k, span, t, new_knot_idx, new_knot_val);
+                    }
+                    else
+                        break;
+                }
+            }
+#endif
+            return any_valid;
+#endif
+        }
+
+        // checks whether knot span can be split in one dimension
+        // returns one of the MFA_SPLIT_* codes; codes >= MFA_SPLIT_FEW_PTS mean the split is invalid
+        // new_knot_idx[k] and new_knot_val[k] are set (to the current span start if invalid)
+        int split_span_dim(
+                int                     k,              // dimension
+                const VectorXi&         span,           // indices of (local) knot span in all dims
+                const TensorProduct<T>& t,              // current tensor
+                vector<KnotIdx>&        new_knot_idx,   // (output) index of new knot in all dims of all_knots
+                vector<T>&              new_knot_val)   // (output) value of new knot in all dims
+        {
             // typing shortcuts
             Tmesh<T>&                   tmesh                   = mfa_data.tmesh;
             vector<vector<T>>&          all_knots               = tmesh.all_knots;
-            vector<vector<int>>&        all_knot_levels         = tmesh.all_knot_levels;
             vector<vector<ParamIdx>>&   all_knot_param_idxs     = tmesh.all_knot_param_idxs;
-            int&                        dom_dim                 = mfa_data.dom_dim;
-            VectorXi&                   p                       = mfa_data.p;
 
-            bool retval = false;
-            for (auto k = 0; k < dom_dim; k++)
             {
                 KnotIdx cur_span    = t.knot_idxs[k][span(k)];
                 KnotIdx next_span   = t.knot_idxs[k][span(k) + 1];
@@ -708,7 +884,7 @@ namespace mfa
                 {
                     new_knot_idx[k] = cur_span;
                     new_knot_val[k] = all_knots[k][cur_span];
-                    return false;
+                    return MFA_SPLIT_FEW_PTS;
                 }
 
                 bool split_span;
@@ -750,12 +926,12 @@ namespace mfa
                     {
                         new_knot_idx[k] = cur_span;
                         new_knot_val[k] = all_knots[k][cur_span];
-                        return false;
+                        return MFA_SPLIT_EMPTY;
                     }
+                    return MFA_SPLIT_NEW;
                 }
+                return MFA_SPLIT_EXISTING;
             }
-
-            return true;
         }
 
     };

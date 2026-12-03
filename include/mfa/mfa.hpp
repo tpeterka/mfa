@@ -46,6 +46,17 @@
 // only for tmesh, not overlays
 // #define MFA_NO_CONSTRAINTS
 
+// adaptive refinement: split knot spans only if they can be split in all dims at once (original behavior)
+// splitting in each dim independently is the default if not defined
+// #define MFA_SPLIT_ALL_DIMS_ONLY
+
+// adaptive refinement: when a knot span with error cannot be split in any dim (already at input point resolution),
+// split the nearest splittable neighboring span within p spans instead
+// #define MFA_SPLIT_NEIGHBOR
+
+// for debugging adaptive refinement: print refinement statistics and global error after each level
+// #define MFA_DEBUG_ADAPTIVE
+
 #ifdef MFA_KOKKOS
 #include <Kokkos_Core.hpp>
 #endif

@@ -3025,6 +3025,9 @@ namespace mfa
                     if (add_success)
                         parent_level++;
                     new_tensors.clear();
+#ifdef MFA_DEBUG_ADAPTIVE
+                    DebugGlobalError(extents, err_limit);
+#endif
                 }
             }   // iterations
 
@@ -3252,6 +3255,171 @@ namespace mfa
         }
 
     private:
+
+#ifdef MFA_DEBUG_ADAPTIVE
+        // debug: decode all input points and report true global max error, the worst point,
+        // and how the over-limit points are distributed among the (deepest) tensors containing them
+        void DebugGlobalError(
+                const VectorX<T>&   extents,                            // extents for normalizing error
+                T                   err_limit = 1e-2)                   // error limit for counting bad points
+        {
+            auto&           tmesh   = mfa_data.tmesh;
+            int             pdim    = mfa_data.max_dim - mfa_data.min_dim + 1;
+            VectorX<T>      ext     = extents.size() ? extents : VectorX<T>::Ones(input.pt_dim);
+            Decoder<T>      decoder(mfa_data, 0);
+            VolIterator     dom_iter(input.ndom_pts());
+            size_t          npts    = dom_iter.tot_iters();
+            vector<T>       errs(npts);
+
+#ifdef MFA_TBB
+            parallel_for (blocked_range<size_t>(0, npts), [&] (blocked_range<size_t>& r)
+            {
+                VectorXi ijk(dom_dim);
+                VectorX<T> param(dom_dim), cpt(pdim);
+                for (auto i = r.begin(); i < r.end(); i++)
+                {
+                    dom_iter.idx_ijk(i, ijk);
+                    for (auto j = 0; j < dom_dim; j++)
+                        param(j) = input.params->param_grid[j][ijk(j)];
+                    decoder.VolPt_tmesh(param, cpt);
+                    T e = 0.0;
+                    for (auto j = 0; j < pdim; j++)
+                        e = std::max(e, fabs(cpt(j) - input.domain(i, mfa_data.min_dim + j)) / ext(mfa_data.min_dim + j));
+                    errs[i] = e;
+                }
+            });
+#else
+            VectorXi ijk(dom_dim);
+            VectorX<T> param(dom_dim), cpt(pdim);
+            for (auto i = 0; i < npts; i++)
+            {
+                dom_iter.idx_ijk(i, ijk);
+                for (auto j = 0; j < dom_dim; j++)
+                    param(j) = input.params->param_grid[j][ijk(j)];
+                decoder.VolPt_tmesh(param, cpt);
+                T e = 0.0;
+                for (auto j = 0; j < pdim; j++)
+                    e = std::max(e, fabs(cpt(j) - input.domain(i, mfa_data.min_dim + j)) / ext(mfa_data.min_dim + j));
+                errs[i] = e;
+            }
+#endif
+
+            // statistics
+            size_t worst = 0, nbad = 0;
+            vector<size_t>  bad_per_tensor(tmesh.tensor_prods.size(), 0);
+            vector<T>       max_per_tensor(tmesh.tensor_prods.size(), 0.0);
+            vector<size_t>  bnd_hist(10, 0);                            // bad points by distance to interior tensor boundary (9 = >= 9 or none)
+            VectorXi ijk2(dom_dim);
+            VectorX<T> param2(dom_dim);
+            for (auto i = 0; i < npts; i++)
+            {
+                if (errs[i] > errs[worst])
+                    worst = i;
+                if (errs[i] > err_limit)
+                {
+                    nbad++;
+                    dom_iter.idx_ijk(i, ijk2);
+                    for (auto j = 0; j < dom_dim; j++)
+                        param2(j) = input.params->param_grid[j][ijk2(j)];
+                    TensorIdx tidx = tmesh.find_tensor(param2);
+                    bad_per_tensor[tidx]++;
+
+                    // distance (in input points) to nearest interior (non-global) boundary of the containing tensor
+                    auto& tt = tmesh.tensor_prods[tidx];
+                    int dist = INT_MAX;
+                    for (auto j = 0; j < dom_dim; j++)
+                    {
+                        if (tt.knot_mins[j] > 0)
+                            dist = std::min(dist, (int)ijk2(j) - (int)tmesh.all_knot_param_idxs[j][tt.knot_mins[j]]);
+                        if (tt.knot_maxs[j] < tmesh.all_knots[j].size() - 1)
+                            dist = std::min(dist, (int)tmesh.all_knot_param_idxs[j][tt.knot_maxs[j]] - (int)ijk2(j));
+                    }
+                    bnd_hist[std::min(dist, 9)]++;
+                    max_per_tensor[tidx] = std::max(max_per_tensor[tidx], errs[i]);
+                }
+            }
+            dom_iter.idx_ijk(worst, ijk2);
+            for (auto j = 0; j < dom_dim; j++)
+                param2(j) = input.params->param_grid[j][ijk2(j)];
+            TensorIdx wt = tmesh.find_tensor(param2);
+            fmt::print(stderr, "[DEBUG_ADAPTIVE] global after adding level: tensors {} max norm err {:.4e} at ijk [{}] param [{}] "
+                    "in tensor {} (level {}, children {}); points > {:.1e}: {} of {}\n",
+                    tmesh.tensor_prods.size(), errs[worst], fmt::join(ijk2, ","), fmt::join(param2, ","),
+                    wt, tmesh.tensor_prods[wt].level, tmesh.tensor_prods[wt].children.size(), err_limit, nbad, npts);
+            fmt::print(stderr, "[DEBUG_ADAPTIVE]   bad pts by distance (input pts) to interior boundary of containing tensor [0..8, >=9]: [{}]\n",
+                    fmt::join(bnd_hist, ","));
+
+            // regressions: points that were within the limit in the previous round and are now over it
+            static vector<T> prev_errs;
+            if (prev_errs.size() == npts)
+            {
+                size_t nnew = 0, nnew_parent = 0;
+                T max_new = 0.0;
+                size_t worst_new = 0;
+                for (auto i = 0; i < npts; i++)
+                {
+                    if (prev_errs[i] <= err_limit && errs[i] > err_limit)
+                    {
+                        nnew++;
+                        dom_iter.idx_ijk(i, ijk2);
+                        for (auto j = 0; j < dom_dim; j++)
+                            param2(j) = input.params->param_grid[j][ijk2(j)];
+                        if (tmesh.tensor_prods[tmesh.find_tensor(param2)].children.size())
+                            nnew_parent++;          // deepest tensor has children, ie, point is in a parent region outside children
+                        if (errs[i] > max_new)
+                        {
+                            max_new = errs[i];
+                            worst_new = i;
+                        }
+                    }
+                }
+                dom_iter.idx_ijk(worst_new, ijk2);
+                fmt::print(stderr, "[DEBUG_ADAPTIVE]   regressions (good last round, bad now): {} ({} outside children in a parent region), "
+                        "worst {:.4e} (was {:.4e}) at ijk [{}]\n", nnew, nnew_parent, max_new, prev_errs[worst_new], fmt::join(ijk2, ","));
+            }
+            prev_errs = errs;
+
+            // neighborhood of worst point: input value and normalized error
+            {
+                int ri = 4;
+                VectorXi nijk(dom_dim);
+                fmt::print(stderr, "[DEBUG_ADAPTIVE]   neighborhood of worst point (rows = j, cols = i): input value / norm err\n");
+                for (int dj = -2; dj <= 4; dj++)
+                {
+                    int jj = ijk2(1) + dj;
+                    if (dom_dim < 2 || jj < 0 || jj >= input.ndom_pts(1))
+                        continue;
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]   j={:3d}:", jj);
+                    for (int di = -ri; di <= ri; di++)
+                    {
+                        int ii = ijk2(0) + di;
+                        if (ii < 0 || ii >= input.ndom_pts(0))
+                            continue;
+                        nijk(0) = ii; nijk(1) = jj;
+                        size_t idx = dom_iter.ijk_idx(nijk);
+                        fmt::print(stderr, " {:8.3f}/{:.3f}", input.domain(idx, mfa_data.min_dim), errs[idx]);
+                    }
+                    fmt::print(stderr, "\n");
+                }
+            }
+            for (auto t = 0; t < tmesh.tensor_prods.size(); t++)
+                if (bad_per_tensor[t])
+                {
+                    auto& tt = tmesh.tensor_prods[t];
+                    vector<size_t> pmin(dom_dim), pmax(dom_dim);
+                    for (auto j = 0; j < dom_dim; j++)
+                    {
+                        pmin[j] = tmesh.all_knot_param_idxs[j][tt.knot_mins[j]];
+                        pmax[j] = tmesh.all_knot_param_idxs[j][tt.knot_maxs[j]];
+                    }
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     tensor {} level {} parent {} nchildren {} knot_mins [{}] knot_maxs [{}] "
+                            "input idx mins [{}] maxs [{}]: bad pts {} max err {:.4e}\n",
+                            t, tt.level, tt.parent, tt.children.size(),
+                            fmt::join(tt.knot_mins, ","), fmt::join(tt.knot_maxs, ","),
+                            fmt::join(pmin, ","), fmt::join(pmax, ","), bad_per_tensor[t], max_per_tensor[t]);
+                }
+        }
+#endif
 
         // print max error, compression factor, and any pother stats at the end of an adaptive iteration
         void PrintAdaptiveStats(
