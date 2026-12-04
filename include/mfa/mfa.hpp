@@ -73,6 +73,23 @@
 //   MFA_RESOLVE_LAMBDA:     lambda relative to mean diagonal of N^T N (default 1e-6)
 // #define MFA_RESOLVE_PARENT_BAND
 
+// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): iteratively reweighted least squares, increasing the
+// weight of fit points with error > MFA_RESOLVE_IRLS_THRESH * err_limit (default 1.0) by (err / thresh)^MFA_RESOLVE_IRLS_POW
+// (default 1, capped at MFA_RESOLVE_IRLS_WMAX = 1e4) for up to MFA_RESOLVE_IRLS_ITERS (default 5) iterations,
+// keeping the iterate with the lowest max error (then fewest bad points) at the fit points
+// (MFA_RESOLVE_SCORE = 1 ranks by fewest bad points first)
+// #define MFA_RESOLVE_IRLS
+
+// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): scale the correction dP by alpha in [0, 1]
+// (MFA_RESOLVE_LINESEARCH_STEPS = 20 values) minimizing the max error (then number of bad points) at the fit points;
+// alpha = 0 is allowed, so the re-solve never increases the max error at the fit points
+// #define MFA_RESOLVE_LINESEARCH
+
+// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): if the conditioning estimate max|D| / min|D| of the
+// LDLT factorization of N^T N + lambda I exceeds this value, raise lambda 10x at a time (up to MFA_RESOLVE_LAMBDA_MAX,
+// default 1e-1 relative to the mean diagonal) until it does not
+// #define MFA_RESOLVE_COND_MAX 1e4
+
 // for debugging adaptive refinement: print refinement statistics and global error after each level
 // #define MFA_DEBUG_ADAPTIVE
 
