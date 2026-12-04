@@ -1452,6 +1452,152 @@ namespace mfa
             }
         }
 
+#ifdef MFA_RESOLVE_PARENT_BAND
+
+        // one control point contribution to a decoded point
+        struct CtrlPtContrib
+        {
+            TensorIdx   t_idx;                                                      // tensor containing the control point
+            size_t      row;                                                        // row of the control point in t.ctrl_pts
+            T           B;                                                          // (unnormalized) weighted basis function product
+        };
+
+        // same logic as VolPt_tmesh (overlays version) but instead of summing, returns the list of control point
+        // contributions and the sum of the weighted basis functions
+        // decoded point = sum(contribs[i].B * ctrl_pts(contribs[i].row)) / B_sum
+        // must be kept consistent with VolPt_tmesh
+        void VolPt_tmesh_contribs(
+                const VectorX<T>&       param,                                      // parameters of point to decode
+                vector<CtrlPtContrib>&  contribs,                                   // (output) control point contributions
+                T&                      B_sum) const                                // (output) sum of weighted basis functions
+        {
+            auto& dom_dim   = mfa_data.dom_dim;
+            auto& tmesh     = mfa_data.tmesh;
+            auto& all_knots = tmesh.all_knots;
+            auto& p         = mfa_data.p;
+
+            contribs.clear();
+            B_sum = 0.0;
+
+            vector<vector<KnotIdx>> anchors(dom_dim);
+            TensorIdx found_idx = tmesh.anchors(param, anchors);
+
+            vector<vector<KnotIdx>> anchor_extents(dom_dim);
+            tmesh.expand_anchors(anchors, found_idx, anchor_extents);
+
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                if (anchor_extents[i][0] < (p(i) + 1) / 2)
+                    anchor_extents[i][0] = (p(i) + 1) / 2;
+                if (anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
+                    anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
+            }
+
+            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
+            {
+                const TensorProduct<T>& t = tmesh.tensor_prods[k];
+
+                vector<KnotIdx> min_anchor(dom_dim);
+                vector<KnotIdx> max_anchor(dom_dim);
+                VectorXi        sub_starts(dom_dim);
+                VectorXi        sub_ends(dom_dim);
+                VectorXi        sub_sizes(dom_dim);
+                VectorXi        ijk(dom_dim);
+
+                // skip entire tensor if it's not the deepest one containing any corner of the anchor extents
+                VectorXi npts(dom_dim);
+                for (auto j = 0; j < dom_dim; j++)
+                {
+                    min_anchor[j] = anchor_extents[j].front();
+                    max_anchor[j] = anchor_extents[j].back();
+                    npts(j)       = 2;
+                }
+                VolIterator     iter(npts);
+                VectorX<T>      target_param(dom_dim);
+                bool            skip = true;
+                while (!iter.done())
+                {
+                    ijk = iter.idx_dim();
+                    for (auto i = 0; i < dom_dim; i++)
+                        target_param(i) = all_knots[i][ijk(i) == 0 ? min_anchor[i] : max_anchor[i]];
+                    if (tmesh.find_tensor(target_param) == k)
+                    {
+                        skip = false;
+                        break;
+                    }
+                    iter.incr_iter();
+                }
+                if (skip)
+                    continue;
+
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
+                    if (t.knot_mins[i] == 0 && min_anchor[i] < (p(i) + 1) / 2)
+                        min_anchor[i] = (p(i) + 1) / 2;
+
+                    if (p(i) % 2 == 0)
+                    {
+                        max_anchor[i] = t.knot_maxs[i] - 1 < anchor_extents[i][1] ? t.knot_maxs[i] - 1 : anchor_extents[i][1];
+                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2 - 1)
+                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 2;
+                    }
+                    else
+                    {
+                        max_anchor[i] = t.knot_maxs[i] < anchor_extents[i][1] ? t.knot_maxs[i] : anchor_extents[i][1];
+                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2)
+                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
+                    }
+                }
+
+                bool found_starts, found_ends;
+                sub_starts  = tmesh.anchor_ctrl_pt_ijk(t, min_anchor, found_starts, false);
+                sub_ends    = tmesh.anchor_ctrl_pt_ijk(t, max_anchor, found_ends, false);
+
+                if (!found_starts && !found_ends)
+                    continue;
+
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    if (!found_starts)
+                        sub_starts(i) = 0;
+                    if (!found_ends || sub_ends(i) >= t.nctrl_pts(i))
+                        sub_ends(i) = t.nctrl_pts(i) - 1;
+                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
+                }
+
+                VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
+                vector<KnotIdx> ctrl_anchor(dom_dim);
+                vector<vector<KnotIdx>> local_knot_idxs(dom_dim);
+
+                while (!vol_iterator1.done())
+                {
+                    vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
+                    tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
+                    size_t idx = vol_iterator1.ijk_idx(ijk);
+
+                    tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
+
+                    T B = 1.0;
+                    for (auto i = 0; i < dom_dim; i++)
+                    {
+                        vector<T> local_knots(p(i) + 2);
+                        for (auto n = 0; n < local_knot_idxs[i].size(); n++)
+                            local_knots[n] = tmesh.all_knots[i][local_knot_idxs[i][n]];
+                        B *= mfa_data.OneBasisFun(i, param(i), local_knots);
+                    }
+
+                    B *= t.weights(idx);
+                    if (B != 0.0)
+                        contribs.push_back({ (TensorIdx)k, idx, B });
+                    B_sum += B;
+
+                    vol_iterator1.incr_iter();
+                }
+            }
+        }
+
+#endif  // MFA_RESOLVE_PARENT_BAND
 
 #endif      // overlays version
 

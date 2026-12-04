@@ -54,6 +54,25 @@
 // split the nearest splittable neighboring span within p spans instead
 // #define MFA_SPLIT_NEIGHBOR
 
+// adaptive refinement: move interior edges of new child tensors outward (within the parent) away from steep input data
+// (normalized 2nd difference > MFA_EDGE_STEEP_FACTOR * err_limit near the edge), up to MFA_EDGE_MAX_SHIFT parent knots
+// #define MFA_EDGE_AVOID_GRADIENT
+
+// adaptive refinement: move interior edges of new child tensors outward (within the parent) away from input points
+// where the current (parent level) model error is high (> MFA_EDGE_ERR_FACTOR * err_limit within p + 1 input points
+// of the edge), up to MFA_EDGE_MAX_SHIFT parent knots
+// (if both this and MFA_EDGE_AVOID_GRADIENT are defined, the gradient adjustment is applied first)
+// #define MFA_EDGE_AVOID_ERROR
+
+// adaptive refinement: after the children of a level are added, jointly re-solve (non-separably, all dims at once) a band
+// of immediate-parent control points just outside each child edge and child control points just inside each interior
+// child edge, fitting the composite decoded model to the input points; solves for corrections dP to the current
+// control points with Tikhonov regularization: (N^T N + lambda I) dP = N^T (Q - C)
+//   MFA_RESOLVE_BAND_WIDTH: parent band width in parent knots (default p)
+//   MFA_RESOLVE_CHILD_BAND: child band width in child knots (default p; 0 = parent band only)
+//   MFA_RESOLVE_LAMBDA:     lambda relative to mean diagonal of N^T N (default 1e-6)
+// #define MFA_RESOLVE_PARENT_BAND
+
 // for debugging adaptive refinement: print refinement statistics and global error after each level
 // #define MFA_DEBUG_ADAPTIVE
 

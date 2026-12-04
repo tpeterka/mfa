@@ -14,8 +14,9 @@
 #include    <mfa/decode.hpp>
 #include    <mfa/new_knots.hpp>
 
-#include    <set>
 #include    <algorithm>
+#include    <map>
+#include    <set>
 
 // temporary utilities for testing
 #include    <ctime>
@@ -2980,6 +2981,15 @@ namespace mfa
 //                 fmt::print(stderr, "\nTmesh before refinement\n\n");
 //                 tmesh.print(true, true, false, false);
 
+#ifdef MFA_EDGE_AVOID_ERROR
+                {
+                    double t_err = MPI_Wtime();
+                    ComputeEdgeErrors(extents);                         // current model error, before Refine inserts knots
+#ifdef MFA_DEBUG_ADAPTIVE
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE] ComputeEdgeErrors time {:.3e} s\n", MPI_Wtime() - t_err);
+#endif
+                }
+#endif
                 Refine(parent_level, iter + 1, err_limit, extents, pad, edge_pad, new_tensors);
 
                 // debug
@@ -3016,12 +3026,25 @@ namespace mfa
                 }
                 else                                                // one iteration only is done
                 {
+#ifdef MFA_EDGE_AVOID_GRADIENT
+                    AdjustEdgesAvoidSteep(new_tensors, extents, err_limit, pad, edge_pad);
+#endif
+#ifdef MFA_EDGE_AVOID_ERROR
+                    AdjustEdgesAvoidError(new_tensors, err_limit, pad, edge_pad);
+#endif
                     CheckNewTensors(new_tensors, pad, edge_pad);
                     fmt::print(stderr, "Level {} done, adding {} new tensor(s)\n", parent_level, new_tensors.size());
                     double add_tensors_time = MPI_Wtime();
+#ifdef MFA_RESOLVE_PARENT_BAND
+                    size_t first_new = tensor_prods.size();
+#endif
                     bool add_success = AddNewTensors(new_tensors);
                     add_tensors_time = MPI_Wtime() - add_tensors_time;
 //                     fmt::print(stderr, "Solving and adding new tensors time:   {:.3e} s.\n", add_tensors_time);
+#ifdef MFA_RESOLVE_PARENT_BAND
+                    if (add_success && tensor_prods.size() > first_new)
+                        ResolveParentBands(first_new, extents, err_limit);
+#endif
                     if (add_success)
                         parent_level++;
                     new_tensors.clear();
@@ -3255,6 +3278,854 @@ namespace mfa
         }
 
     private:
+
+#ifdef MFA_RESOLVE_PARENT_BAND
+
+#ifndef MFA_RESOLVE_BAND_WIDTH
+#define MFA_RESOLVE_BAND_WIDTH  -1      // parent band width in parent knots; -1: p
+#endif
+#ifndef MFA_RESOLVE_CHILD_BAND
+#define MFA_RESOLVE_CHILD_BAND  -1      // child band width in child knots; -1: p, 0: no child control points
+#endif
+#ifndef MFA_RESOLVE_LAMBDA
+#define MFA_RESOLVE_LAMBDA      1e-6    // Tikhonov lambda relative to mean diagonal of N^T N
+#endif
+
+        // decodes a point using only the control points of one tensor and the knots of that tensor (its own level)
+        // used for diagnosing how well the parent alone represents its level
+        // per-dimension precomputed local knot vectors (in parameter space) of the control points of the tensor
+        struct AloneBasis
+        {
+            vector<vector<vector<T>>>   loc_knots;      // [dim][ctrl pt idx][p + 2]
+            vector<vector<bool>>        valid;          // [dim][ctrl pt idx] local knot vector fully inside the tensor
+        };
+
+        void InitAloneBasis(
+                const TensorProduct<T>& t,
+                AloneBasis&             ab) const
+        {
+            const auto& tmesh = mfa_data.tmesh;
+            ab.loc_knots.resize(dom_dim);
+            ab.valid.resize(dom_dim);
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                int p           = mfa_data.p(i);
+                int nknots      = p + 2;
+                int nprev       = p % 2 == 0 ? nknots / 2 - 1 : nknots / 2;
+                const auto& kidx = t.knot_idxs[i];
+                int last        = tmesh.all_knots[i].size() - 1;
+                ab.loc_knots[i].resize(t.nctrl_pts(i));
+                ab.valid[i].resize(t.nctrl_pts(i));
+                for (auto j = 0; j < t.nctrl_pts(i); j++)
+                {
+                    KnotIdx a   = tmesh.ctrl_pt_anchor_dim(i, t, j);
+                    int pos     = std::lower_bound(kidx.begin(), kidx.end(), a) - kidx.begin();
+                    bool valid  = true;
+                    ab.loc_knots[i][j].resize(nknots);
+                    for (auto n = 0; n < nknots; n++)
+                    {
+                        int q = pos - nprev + n;
+                        KnotIdx g;
+                        if (q < 0)
+                        {
+                            g = t.knot_mins[i] == 0 ? 0 : kidx.front();
+                            if (t.knot_mins[i] != 0)
+                                valid = false;
+                        }
+                        else if (q >= (int)kidx.size())
+                        {
+                            g = t.knot_maxs[i] == last ? last : kidx.back();
+                            if (t.knot_maxs[i] != last)
+                                valid = false;
+                        }
+                        else
+                            g = kidx[q];
+                        ab.loc_knots[i][j][n] = tmesh.all_knots[i][g];
+                    }
+                    ab.valid[i][j] = valid;
+                }
+            }
+        }
+
+        // returns false if the point cannot be decoded with the tensor alone (some basis function crosses the tensor boundary)
+        bool DecodeAlone(
+                const TensorProduct<T>& t,
+                const AloneBasis&       ab,
+                const MatrixX<T>&       ctrl_pts,       // control points of t to use
+                const VectorX<T>&       param,
+                VectorX<T>&             out_pt) const
+        {
+            vector<vector<pair<int, T>>> nz(dom_dim);
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                T u = param(i);
+                for (auto j = 0; j < t.nctrl_pts(i); j++)
+                {
+                    const auto& lk = ab.loc_knots[i][j];
+                    if (u < lk.front() || u > lk.back())
+                        continue;
+                    if (!ab.valid[i][j])
+                        return false;
+                    T B = mfa_data.OneBasisFun(i, u, lk);
+                    if (B != 0.0)
+                        nz[i].push_back(make_pair(j, B));
+                }
+                if (nz[i].empty())
+                    return false;
+            }
+            VectorXi n(dom_dim);
+            for (auto i = 0; i < dom_dim; i++)
+                n(i) = nz[i].size();
+            VolIterator it(n);
+            VolIterator cp_it(t.nctrl_pts);
+            VectorXi    ijk(dom_dim), cp_ijk(dom_dim);
+            out_pt = VectorX<T>::Zero(ctrl_pts.cols());
+            T B_sum = 0.0;
+            while (!it.done())
+            {
+                it.idx_ijk(it.cur_iter(), ijk);
+                T B = 1.0;
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    cp_ijk(i) = nz[i][ijk(i)].first;
+                    B *= nz[i][ijk(i)].second;
+                }
+                out_pt += B * ctrl_pts.row(cp_it.ijk_idx(cp_ijk)).transpose();
+                B_sum += B;
+                it.incr_iter();
+            }
+            if (B_sum <= 0.0)
+                return false;
+            out_pt /= B_sum;
+            return true;
+        }
+
+        // after the children of a level are added, jointly re-solve (all dims at once, not separably) a band of
+        // immediate-parent control points just outside each child edge and child control points just inside each
+        // interior child edge, fitting the composite decoded model to the input points
+        // solves (N^T N + lambda I) dP = N^T (Q - C), P += dP
+        // N(i, j) = B_j(u_i) / B_sum(u_i) (same normalized basis as the decoder)
+        void ResolveParentBands(
+                size_t              first_new,          // index of first tensor added in this level
+                const VectorX<T>&   extents,            // extents for normalizing errors (size 0: do not normalize)
+                T                   err_limit)          // normalized error limit (for diagnostics)
+        {
+            auto&       tmesh       = mfa_data.tmesh;
+            auto&       tensor_prods = tmesh.tensor_prods;
+            int         pdim        = mfa_data.max_dim - mfa_data.min_dim + 1;
+            VectorX<T>  ext         = extents.size() ? extents : VectorX<T>::Ones(input.pt_dim);
+            VectorXi    all_npts    = input.ndom_pts();
+            VolIterator dom_iter(all_npts);
+            size_t      npts        = dom_iter.tot_iters();
+            Decoder<T>  decoder(mfa_data, 0);
+            typedef typename Decoder<T>::CtrlPtContrib Contrib;
+
+            double t_start = MPI_Wtime();
+
+            // group new tensors by parent
+            std::map<TensorIdx, vector<TensorIdx>> children_of;
+            for (auto k = first_new; k < tensor_prods.size(); k++)
+                if (tensor_prods[k].parent_exists)
+                    children_of[tensor_prods[k].parent].push_back(k);
+
+            vector<char> marked(npts, 0);
+            size_t tot_free_par = 0, tot_free_child = 0, tot_fit = 0;
+#ifdef MFA_DEBUG_ADAPTIVE
+            static bool consistency_checked = false;
+#endif
+
+            for (auto& pc : children_of)
+            {
+                TensorIdx               par_idx     = pc.first;
+                const vector<TensorIdx>& kids       = pc.second;
+                TensorProduct<T>&       par         = tensor_prods[par_idx];
+
+                // ----- free control points -----
+
+                // free control points as (tensor, row) pairs; column index = position in the vector
+                vector<pair<TensorIdx, size_t>> free_cps;
+                vector<vector<KnotIdx>>         free_anchors;
+                // per-tensor row -> column lookup (-1: not free)
+                vector<pair<TensorIdx, vector<int>>> col_of;
+
+                // parent band
+                {
+                    vector<vector<KnotIdx>> pad_mins(kids.size(), vector<KnotIdx>(dom_dim));
+                    vector<vector<KnotIdx>> pad_maxs(kids.size(), vector<KnotIdx>(dom_dim));
+                    for (auto c = 0; c < kids.size(); c++)
+                    {
+                        const auto& tc = tensor_prods[kids[c]];
+                        for (auto i = 0; i < dom_dim; i++)
+                        {
+                            int w = MFA_RESOLVE_BAND_WIDTH < 0 ? mfa_data.p(i) : MFA_RESOLVE_BAND_WIDTH;
+                            tmesh.knot_idx_ofst(par, tc.knot_mins[i], -w, i, true, pad_mins[c][i]);
+                            tmesh.knot_idx_ofst(par, tc.knot_maxs[i], w, i, true, pad_maxs[c][i]);
+                        }
+                    }
+                    col_of.push_back(make_pair(par_idx, vector<int>(par.ctrl_pts.rows(), -1)));
+                    auto& cols = col_of.back().second;
+                    VolIterator vi(par.nctrl_pts);
+                    VectorXi ijk(dom_dim);
+                    vector<KnotIdx> anchor(dom_dim);
+                    vector<TensorIdx> lookup;
+                    while (!vi.done())
+                    {
+                        vi.idx_ijk(vi.cur_iter(), ijk);
+                        tmesh.ctrl_pt_anchor(par, ijk, anchor);
+                        bool in_band = false, in_kid = false;
+                        for (auto c = 0; c < kids.size(); c++)
+                        {
+                            const auto& tc = tensor_prods[kids[c]];
+                            if (tmesh.in(anchor, tc.knot_mins, tc.knot_maxs))
+                            {
+                                in_kid = true;
+                                break;
+                            }
+                            if (tmesh.in(anchor, pad_mins[c], pad_maxs[c]))
+                                in_band = true;
+                        }
+                        if (in_band && !in_kid && tmesh.lookup_tensor(anchor, lookup) && lookup.back() == par_idx)
+                        {
+                            cols[vi.cur_iter()] = free_cps.size();
+                            free_cps.push_back(make_pair(par_idx, (size_t)vi.cur_iter()));
+                            free_anchors.push_back(anchor);
+                        }
+                        vi.incr_iter();
+                    }
+                }
+                size_t nfree_par = free_cps.size();
+
+                // child bands
+                for (auto c = 0; c < kids.size(); c++)
+                {
+                    TensorIdx   kid_idx = kids[c];
+                    const auto& tc      = tensor_prods[kid_idx];
+                    col_of.push_back(make_pair(kid_idx, vector<int>(tc.ctrl_pts.rows(), -1)));
+                    auto& cols = col_of.back().second;
+                    VolIterator vi(tc.nctrl_pts);
+                    VectorXi ijk(dom_dim);
+                    vector<KnotIdx> anchor(dom_dim);
+                    vector<TensorIdx> lookup;
+                    while (!vi.done())
+                    {
+                        vi.idx_ijk(vi.cur_iter(), ijk);
+                        tmesh.ctrl_pt_anchor(tc, ijk, anchor);
+                        bool in_band = false;
+                        for (auto i = 0; i < dom_dim && !in_band; i++)
+                        {
+                            int p   = mfa_data.p(i);
+                            int wc  = MFA_RESOLVE_CHILD_BAND < 0 ? p : MFA_RESOLVE_CHILD_BAND;
+                            if (wc == 0)
+                                break;
+                            if (tc.knot_mins[i] > 0 &&
+                                    tmesh.knot_idx_dist(tc, tc.knot_mins[i], anchor[i], i, false) < wc)
+                                in_band = true;
+                            if (tc.knot_maxs[i] < tmesh.all_knots[i].size() - 1)
+                            {
+                                KnotIdx d = tmesh.knot_idx_dist(tc, anchor[i], tc.knot_maxs[i], i, false);
+                                if ((p % 2 == 1 && d < wc) || (p % 2 == 0 && d <= wc))
+                                    in_band = true;
+                            }
+                        }
+                        if (in_band && tmesh.lookup_tensor(anchor, lookup) && lookup.back() == kid_idx)
+                        {
+                            cols[vi.cur_iter()] = free_cps.size();
+                            free_cps.push_back(make_pair(kid_idx, (size_t)vi.cur_iter()));
+                            free_anchors.push_back(anchor);
+                        }
+                        vi.incr_iter();
+                    }
+                }
+                size_t nfree = free_cps.size();
+                if (nfree == 0)
+                    continue;
+
+                // ----- fit points: union of supports of free control points -----
+
+                vector<size_t> fit_pts;
+                {
+                    vector<vector<KnotIdx>> loc;
+                    VectorXi sub_starts(dom_dim), sub_npts(dom_dim);
+                    for (auto f = 0; f < nfree; f++)
+                    {
+                        tmesh.knot_intersections(free_anchors[f], loc);
+                        for (auto i = 0; i < dom_dim; i++)
+                        {
+                            KnotIdx lo  = loc[i].front();
+                            KnotIdx hi  = loc[i].back();
+                            size_t  s   = tmesh.all_knot_param_idxs[i][lo];
+                            size_t  e   = (hi >= tmesh.all_knots[i].size() - 1) ?
+                                all_npts(i) - 1 : tmesh.all_knot_param_idxs[i][hi];
+                            if (e > all_npts(i) - 1)
+                                e = all_npts(i) - 1;
+                            if (e < s)
+                                e = s;
+                            sub_starts(i)   = s;
+                            sub_npts(i)     = e - s + 1;
+                        }
+                        VolIterator vi(sub_npts, sub_starts, all_npts);
+                        while (!vi.done())
+                        {
+                            size_t idx = vi.sub_full_idx(vi.cur_iter());
+                            if (!marked[idx])
+                            {
+                                marked[idx] = 1;
+                                fit_pts.push_back(idx);
+                            }
+                            vi.incr_iter();
+                        }
+                    }
+                    for (auto idx : fit_pts)
+                        marked[idx] = 0;
+                    std::sort(fit_pts.begin(), fit_pts.end());
+                }
+                size_t nfit = fit_pts.size();
+
+                // ----- rows of N and residuals -----
+
+                vector<vector<pair<int, T>>>    rows(nfit);
+                MatrixX<T>                      R(nfit, pdim);
+                vector<char>                    in_par(nfit, 0);    // fit point is decoded with the parent as the deepest tensor
+
+                auto fill_row = [&](size_t r, VectorXi& ijk, VectorX<T>& param, vector<Contrib>& contribs, VectorX<T>& C)
+                {
+                    size_t idx = fit_pts[r];
+                    dom_iter.idx_ijk(idx, ijk);
+                    for (auto j = 0; j < dom_dim; j++)
+                        param(j) = input.params->param_grid[j][ijk(j)];
+                    T B_sum;
+                    decoder.VolPt_tmesh_contribs(param, contribs, B_sum);
+                    C.setZero();
+                    rows[r].clear();
+                    if (B_sum <= 0.0)
+                    {
+                        R.row(r).setZero();
+                        return;
+                    }
+                    for (auto& ct : contribs)
+                    {
+                        const auto& tt = tensor_prods[ct.t_idx];
+                        C += (ct.B / B_sum) * tt.ctrl_pts.row(ct.row).transpose();
+                        for (auto& co : col_of)
+                        {
+                            if (co.first == ct.t_idx)
+                            {
+                                int col = co.second[ct.row];
+                                if (col >= 0)
+                                    rows[r].push_back(make_pair(col, ct.B / B_sum));
+                                break;
+                            }
+                        }
+                    }
+                    for (auto j = 0; j < pdim; j++)
+                        R(r, j) = input.domain(idx, mfa_data.min_dim + j) - C(j);
+                    in_par[r] = (tmesh.find_tensor(param) == par_idx);
+                };
+
+#ifdef MFA_TBB
+                parallel_for (blocked_range<size_t>(0, nfit), [&] (blocked_range<size_t>& br)
+                {
+                    VectorXi ijk(dom_dim);
+                    VectorX<T> param(dom_dim), C(pdim);
+                    vector<Contrib> contribs;
+                    for (auto r = br.begin(); r < br.end(); r++)
+                        fill_row(r, ijk, param, contribs, C);
+                });
+#else
+                {
+                    VectorXi ijk(dom_dim);
+                    VectorX<T> param(dom_dim), C(pdim);
+                    vector<Contrib> contribs;
+                    for (auto r = 0; r < nfit; r++)
+                        fill_row(r, ijk, param, contribs, C);
+                }
+#endif
+
+#ifdef MFA_DEBUG_ADAPTIVE
+                // one-time check that the contributions reproduce VolPt_tmesh
+                if (!consistency_checked)
+                {
+                    consistency_checked = true;
+                    T maxdiff = 0.0;
+                    VectorXi ijk(dom_dim);
+                    VectorX<T> param(dom_dim), cpt(pdim);
+                    size_t nchk = std::min(nfit, (size_t)2000);
+                    for (auto r = 0; r < nchk; r++)
+                    {
+                        size_t idx = fit_pts[r * nfit / nchk];
+                        size_t rr  = r * nfit / nchk;
+                        dom_iter.idx_ijk(idx, ijk);
+                        for (auto j = 0; j < dom_dim; j++)
+                            param(j) = input.params->param_grid[j][ijk(j)];
+                        decoder.VolPt_tmesh(param, cpt);
+                        for (auto j = 0; j < pdim; j++)
+                        {
+                            T C = input.domain(idx, mfa_data.min_dim + j) - R(rr, j);
+                            maxdiff = std::max(maxdiff, fabs(C - cpt(j)) / ext(mfa_data.min_dim + j));
+                        }
+                    }
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE] ResolveParentBands: contribs vs VolPt_tmesh max normalized diff {:.3e} ({} pts)\n",
+                            maxdiff, nchk);
+                }
+#endif
+
+                // ----- assemble and solve -----
+
+                vector<Eigen::Triplet<T>> trips;
+                for (auto r = 0; r < nfit; r++)
+                    for (auto& e : rows[r])
+                        trips.push_back(Eigen::Triplet<T>(r, e.first, e.second));
+                SparseMatrixX<T> N(nfit, nfree);
+                N.setFromTriplets(trips.begin(), trips.end());
+                SparseMatrixX<T> NtN = N.transpose() * N;
+                MatrixX<T>       rhs = N.transpose() * R;
+
+                T diag_mean = 0.0;
+                for (auto j = 0; j < nfree; j++)
+                    diag_mean += NtN.coeff(j, j);
+                diag_mean /= nfree;
+                T lambda = MFA_RESOLVE_LAMBDA * (diag_mean > 0.0 ? diag_mean : 1.0);
+                SparseMatrixX<T> I(nfree, nfree);
+                I.setIdentity();
+                NtN += lambda * I;
+
+                Eigen::SimplicialLDLT<SparseMatrixX<T>> solver;
+                solver.compute(NtN);
+                if (solver.info() != Eigen::Success)
+                {
+                    fmt::print(stderr, "WARNING: ResolveParentBands: factorization failed for parent {}, skipping\n", par_idx);
+                    continue;
+                }
+                MatrixX<T> dP = solver.solve(rhs);
+                if (solver.info() != Eigen::Success)
+                {
+                    fmt::print(stderr, "WARNING: ResolveParentBands: solve failed for parent {}, skipping\n", par_idx);
+                    continue;
+                }
+
+#ifdef MFA_DEBUG_ADAPTIVE
+                MatrixX<T> par_old_ctrl = par.ctrl_pts;
+#endif
+
+                // update control points
+                for (auto f = 0; f < nfree; f++)
+                    tensor_prods[free_cps[f].first].ctrl_pts.row(free_cps[f].second) += dP.row(f);
+
+                tot_free_par    += nfree_par;
+                tot_free_child  += nfree - nfree_par;
+                tot_fit         += nfit;
+
+#ifdef MFA_DEBUG_ADAPTIVE
+                {
+                    // composite error before / after (decode is linear in the control points: r_after = r - N dP)
+                    MatrixX<T> R_after = R - N * dP;
+                    auto nerr = [&](const MatrixX<T>& M, size_t r)
+                    {
+                        T e = 0.0;
+                        for (auto j = 0; j < pdim; j++)
+                            e = std::max(e, fabs(M(r, j)) / ext(mfa_data.min_dim + j));
+                        return e;
+                    };
+                    T max_b = 0, max_a = 0, ss_b = 0, ss_a = 0, max_incr = 0;
+                    size_t nbad_b = 0, nbad_a = 0, nnew_bad = 0;
+                    for (auto r = 0; r < nfit; r++)
+                    {
+                        T eb = nerr(R, r), ea = nerr(R_after, r);
+                        max_b = std::max(max_b, eb);
+                        max_a = std::max(max_a, ea);
+                        ss_b += eb * eb;
+                        ss_a += ea * ea;
+                        max_incr = std::max(max_incr, ea - eb);
+                        if (eb > err_limit) nbad_b++;
+                        if (ea > err_limit) nbad_a++;
+                        if (eb <= err_limit && ea > err_limit) nnew_bad++;
+                    }
+
+                    // parent alone before / after on band points decoded with the parent as the deepest tensor
+                    AloneBasis ab;
+                    InitAloneBasis(par, ab);
+                    T pa_max_b = 0, pa_max_a = 0;
+                    size_t npa = 0, npa_skip = 0;
+                    VectorXi ijk(dom_dim);
+                    VectorX<T> param(dom_dim), cb(pdim), ca(pdim);
+                    for (auto r = 0; r < nfit; r++)
+                    {
+                        if (!in_par[r] || rows[r].empty())
+                            continue;
+                        size_t idx = fit_pts[r];
+                        dom_iter.idx_ijk(idx, ijk);
+                        for (auto j = 0; j < dom_dim; j++)
+                            param(j) = input.params->param_grid[j][ijk(j)];
+                        if (!DecodeAlone(par, ab, par_old_ctrl, param, cb) || !DecodeAlone(par, ab, par.ctrl_pts, param, ca))
+                        {
+                            npa_skip++;
+                            continue;
+                        }
+                        npa++;
+                        for (auto j = 0; j < pdim; j++)
+                        {
+                            T q = input.domain(idx, mfa_data.min_dim + j);
+                            pa_max_b = std::max(pa_max_b, fabs(cb(j) - q) / ext(mfa_data.min_dim + j));
+                            pa_max_a = std::max(pa_max_a, fabs(ca(j) - q) / ext(mfa_data.min_dim + j));
+                        }
+                    }
+
+                    T max_dp = 0.0;
+                    for (auto f = 0; f < nfree; f++)
+                        for (auto j = 0; j < pdim; j++)
+                            max_dp = std::max(max_dp, fabs(dP(f, j)) / ext(mfa_data.min_dim + j));
+
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE] ResolveParentBands: parent {} (level {}) {} children: free cps parent {} child {}, fit pts {}, lambda {:.3e}\n",
+                            par_idx, par.level, kids.size(), nfree_par, nfree - nfree_par, nfit, lambda);
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     composite err at fit pts: max {:.3e} -> {:.3e}, rms {:.3e} -> {:.3e}, bad {} -> {} (newly bad {}, max incr {:.3e}), max |dP| {:.3e}\n",
+                            max_b, max_a, sqrt(ss_b / nfit), sqrt(ss_a / nfit), nbad_b, nbad_a, nnew_bad, max_incr, max_dp);
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     parent-alone err at band pts: max {:.3e} -> {:.3e} ({} pts, {} skipped at parent boundary)\n",
+                            pa_max_b, pa_max_a, npa, npa_skip);
+                }
+#endif
+            }   // parents
+
+            fmt::print(stderr, "ResolveParentBands: {} parent(s), free cps parent {} child {}, fit pts {}, time {:.3e} s\n",
+                    children_of.size(), tot_free_par, tot_free_child, tot_fit, MPI_Wtime() - t_start);
+        }
+
+#endif  // MFA_RESOLVE_PARENT_BAND
+
+#if defined(MFA_EDGE_AVOID_GRADIENT) || defined(MFA_EDGE_AVOID_ERROR)
+
+#ifndef MFA_EDGE_MAX_SHIFT
+#define MFA_EDGE_MAX_SHIFT      -1      // max outward shift of an edge in parent knots; -1: 2 * pad
+#endif
+
+        // input points in a slab around the edge of a candidate tensor:
+        // the edge hyperplane in dim j at knot K (restricted to the extents of the tensor in the other dims),
+        // thickened by +/- w input points in dim j
+        // calls f(dom_idx) for each such input point
+        template <typename F>
+        void ForEdgePoints(
+                const TensorProduct<T>&     t,                          // candidate tensor
+                int                         j,                          // current dimension
+                KnotIdx                     K,                          // global knot idx of the edge in dim j
+                int                         w,                          // half width of slab in input points
+                F                           f)                          // f(size_t dom_idx)
+        {
+            auto& all_knot_param_idxs   = mfa_data.tmesh.all_knot_param_idxs;
+            VectorXi all_npts = input.ndom_pts();
+            VectorXi sub_npts(dom_dim);
+            VectorXi sub_starts(dom_dim);
+            long q = all_knot_param_idxs[j][K];                         // first input point at or after the edge
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                long s, e;
+                if (i == j)
+                {
+                    s = std::max(q - w, 0L);
+                    e = std::min(q + w, (long)all_npts(i) - 1);
+                }
+                else
+                {
+                    s = all_knot_param_idxs[i][t.knot_mins[i]];
+                    e = std::min((long)all_knot_param_idxs[i][t.knot_maxs[i]], (long)all_npts(i) - 1);
+                }
+                sub_starts(i)   = s;
+                sub_npts(i)     = std::max(e - s + 1, 1L);
+            }
+            VolIterator slab_iter(sub_npts, sub_starts, all_npts);
+            VolIterator dom_iter(all_npts);
+            size_t n = slab_iter.tot_iters();
+#ifdef MFA_TBB
+            parallel_for (blocked_range<size_t>(0, n), [&] (blocked_range<size_t>& r)
+            {
+                VectorXi ijk(dom_dim);
+                for (auto k = r.begin(); k < r.end(); k++)
+                {
+                    slab_iter.idx_ijk(k, ijk);
+                    f(dom_iter.ijk_idx(ijk));
+                }
+            });
+#else
+            VectorXi ijk(dom_dim);
+            for (size_t k = 0; k < n; k++)
+            {
+                slab_iter.idx_ijk(k, ijk);
+                f(dom_iter.ijk_idx(ijk));
+            }
+#endif
+        }
+
+        // moves interior edges of candidate tensors outward (within the parent) to positions where metric(t, j, K) <= thresh,
+        // or to the position with the smallest metric within max_shift parent knots
+        // edges only grow, so the candidate still covers all knots that were inserted
+        template <typename M>
+        void AdjustEdges(
+                vector<TensorProduct<T>>&   new_tensors,                // candidate tensors
+                M                           metric,                     // metric(const TensorProduct<T>& t, int j, KnotIdx K) -> T
+                T                           thresh,                     // metric threshold
+                int                         pad,                        // padding per side
+                int                         edge_pad,                   // extra padding per side at global edge
+                const char*                 name)                       // name for debug printing
+        {
+            auto&       tmesh           = mfa_data.tmesh;
+            auto&       tensor_prods    = tmesh.tensor_prods;
+            int         max_shift       = MFA_EDGE_MAX_SHIFT >= 0 ? MFA_EDGE_MAX_SHIFT : 2 * pad;
+
+            size_t nedges = 0, nbad = 0, nmoved = 0, nfixed = 0, tot_shift = 0;
+
+            // whether trial tensor overlaps an existing tensor deeper than its parent (other than at adjacency)
+            // (tensor parent field is only maintained for candidates, so check by level)
+            auto overlaps_existing = [&](const TensorProduct<T>& trial) -> bool
+            {
+                int par_level = tensor_prods[trial.parent].level;
+                for (auto& e : tensor_prods)
+                    if (e.level > par_level && tmesh.intersect(trial, e, 0, false))
+                        return true;
+                return false;
+            };
+
+            for (auto& t : new_tensors)
+            {
+                if (t.level < 0)
+                    continue;
+                const TensorProduct<T>& par = tensor_prods[t.parent];
+                bool moved = false;
+
+                for (auto j = 0; j < dom_dim; j++)
+                {
+                    for (int side = 0; side < 2; side++)                // 0: min edge, 1: max edge
+                    {
+                        KnotIdx& edge   = side == 0 ? t.knot_mins[j] : t.knot_maxs[j];
+                        KnotIdx  limit  = side == 0 ? par.knot_mins[j] : par.knot_maxs[j];
+                        int      sgn    = side == 0 ? -1 : 1;
+                        if (edge == limit)                              // edge coincides with parent edge, not an interior child edge
+                            continue;
+                        nedges++;
+
+                        T m = metric(t, j, edge);
+                        if (m <= thresh)
+                            continue;
+                        nbad++;
+
+                        KnotIdx orig    = edge;
+                        KnotIdx best    = edge;
+                        T       best_m  = m;
+                        KnotIdx K       = edge;
+                        for (auto s = 0; s < max_shift; s++)
+                        {
+                            if (K == limit)
+                                break;
+                            KnotIdx K2;
+                            tmesh.knot_idx_ofst(par, K, sgn, j, false, K2);
+                            if (K2 == K || (side == 0 && K2 < limit) || (side == 1 && K2 > limit))
+                                break;
+                            edge = K2;                                  // trial position
+                            if (overlaps_existing(t))
+                            {
+                                edge = K;
+                                break;
+                            }
+                            K = K2;
+                            T mc = metric(t, j, K);
+                            if (mc < best_m)
+                            {
+                                best    = K;
+                                best_m  = mc;
+                            }
+                            if (mc <= thresh)
+                                break;
+                        }
+                        edge = best;
+                        if (best != orig)
+                        {
+                            moved = true;
+                            nmoved++;
+                            tot_shift += (side == 0) ? orig - best : best - orig;
+                        }
+                        if (best_m <= thresh)
+                            nfixed++;
+                    }
+                }
+
+                // don't leave the parent with a small remainder next to a moved edge
+                if (moved)
+                {
+                    TensorProduct<T> trial = t;
+                    tmesh.clamp_to_parent(trial, pad, edge_pad);
+                    if (!overlaps_existing(trial))
+                        t = trial;
+                }
+            }
+
+#ifdef MFA_DEBUG_ADAPTIVE
+            fmt::print(stderr, "[DEBUG_ADAPTIVE] AdjustEdges({}): interior edges {} over thresh {} moved {} now under thresh {} "
+                    "total shift (knot idxs) {} thresh {:.3e}\n", name, nedges, nbad, nmoved, nfixed, tot_shift, thresh);
+#endif
+        }
+
+#endif  // MFA_EDGE_AVOID_GRADIENT || MFA_EDGE_AVOID_ERROR
+
+#ifdef MFA_EDGE_AVOID_ERROR
+
+#ifndef MFA_EDGE_ERR_FACTOR
+#define MFA_EDGE_ERR_FACTOR     1.0     // edge is bad if current model error near the edge > factor * err_limit
+#endif
+
+        vector<T>   edge_errs_;                                         // normalized error of current model at all input points
+
+        // decodes all input points with the current model and caches their normalized errors in edge_errs_
+        // must be called before Refine inserts knots for the next level: decoding after knot insertion and before
+        // AddNewTensors was observed to be ~1000x slower per point (likely due to inserted knots not yet in any tensor)
+        void ComputeEdgeErrors(const VectorX<T>& extents)               // extents for normalizing (size 0: do not normalize)
+        {
+            VectorX<T>  ext     = extents.size() ? extents : VectorX<T>::Ones(input.pt_dim);
+            int         pdim    = mfa_data.max_dim - mfa_data.min_dim + 1;
+            Decoder<T>  decoder(mfa_data, 0);
+            VolIterator dom_iter(input.ndom_pts());
+            size_t      npts    = dom_iter.tot_iters();
+            edge_errs_.resize(npts);
+
+            auto err_at = [&](size_t i, VectorXi& ijk, VectorX<T>& param, VectorX<T>& cpt)
+            {
+                dom_iter.idx_ijk(i, ijk);
+                for (auto j = 0; j < dom_dim; j++)
+                    param(j) = input.params->param_grid[j][ijk(j)];
+                decoder.VolPt_tmesh(param, cpt);
+                T e = 0.0;
+                for (auto j = 0; j < pdim; j++)
+                    e = std::max(e, fabs(cpt(j) - input.domain(i, mfa_data.min_dim + j)) / ext(mfa_data.min_dim + j));
+                edge_errs_[i] = e;
+            };
+
+#ifdef MFA_TBB
+            parallel_for (blocked_range<size_t>(0, npts), [&] (blocked_range<size_t>& r)
+            {
+                VectorXi ijk(dom_dim);
+                VectorX<T> param(dom_dim), cpt(pdim);
+                for (auto i = r.begin(); i < r.end(); i++)
+                    err_at(i, ijk, param, cpt);
+            });
+#else
+            VectorXi ijk(dom_dim);
+            VectorX<T> param(dom_dim), cpt(pdim);
+            for (size_t i = 0; i < npts; i++)
+                err_at(i, ijk, param, cpt);
+#endif
+        }
+
+        // moves interior edges of candidate tensors outward (within the parent) away from input points
+        // where the current model error is high, so that the blending region between child and parent
+        // does not lie where the parent is already bad
+        // uses errors cached by ComputeEdgeErrors()
+        void AdjustEdgesAvoidError(
+                vector<TensorProduct<T>>&   new_tensors,                // candidate tensors
+                T                           err_limit,                  // normalized error limit
+                int                         pad,                        // padding per side
+                int                         edge_pad)                   // extra padding per side at global edge
+        {
+            auto metric = [&](const TensorProduct<T>& t, int j, KnotIdx K) -> T
+            {
+                int w = mfa_data.p(j) + 1;
+#ifdef MFA_TBB
+                enumerable_thread_specific<T> thread_max(0.0);
+                ForEdgePoints(t, j, K, w, [&](size_t idx) { thread_max.local() = std::max(thread_max.local(), edge_errs_[idx]); });
+                T m = 0.0;
+                for (auto& v : thread_max)
+                    m = std::max(m, v);
+                return m;
+#else
+                T m = 0.0;
+                ForEdgePoints(t, j, K, w, [&](size_t idx) { m = std::max(m, edge_errs_[idx]); });
+                return m;
+#endif
+            };
+
+            AdjustEdges(new_tensors, metric, MFA_EDGE_ERR_FACTOR * err_limit, pad, edge_pad, "error");
+        }
+
+#endif  // MFA_EDGE_AVOID_ERROR
+
+#ifdef MFA_EDGE_AVOID_GRADIENT
+
+#ifndef MFA_EDGE_STEEP_FACTOR
+#define MFA_EDGE_STEEP_FACTOR   1.0     // edge is steep if normalized 2nd difference of input > factor * err_limit
+#endif
+
+        // steepness of input data near the edge of a candidate tensor
+        // max over the input points on the edge hyperplane (within the extents of the tensor in the other dims)
+        // and within +/- p input points of the edge, of the normalized 2nd difference in the current dim
+        T EdgeSteepness(
+                const TensorProduct<T>&     t,                          // candidate tensor
+                int                         j,                          // current dimension
+                KnotIdx                     K,                          // global knot idx of the edge in dim j
+                const VectorX<T>&           ext)                        // extents for normalizing
+        {
+            auto& tmesh                 = mfa_data.tmesh;
+            auto& all_knot_param_idxs   = tmesh.all_knot_param_idxs;
+            auto& p                     = mfa_data.p;
+
+            VectorXi all_npts = input.ndom_pts();
+            VectorXi sub_npts(dom_dim);
+            VectorXi sub_starts(dom_dim);
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                if (i == j)
+                {
+                    sub_starts(i)   = 0;
+                    sub_npts(i)     = 1;
+                    continue;
+                }
+                long s = all_knot_param_idxs[i][t.knot_mins[i]];
+                long e = std::min((long)all_knot_param_idxs[i][t.knot_maxs[i]], (long)all_npts(i) - 1);
+                sub_starts(i)   = s;
+                sub_npts(i)     = std::max(e - s + 1, 1L);
+            }
+
+            long q = all_knot_param_idxs[j][K];                         // first input point at or after the edge
+            int  w = p(j);
+            VolIterator hyper_iter(sub_npts, sub_starts, all_npts);     // input points on the edge hyperplane
+            VolIterator dom_iter(all_npts);
+            VectorXi    ijk(dom_dim);
+            T           max_steep = 0.0;
+            while (!hyper_iter.done())
+            {
+                for (auto i = 0; i < dom_dim; i++)
+                    ijk(i) = hyper_iter.idx_dim(i);
+                for (long r = q - w; r <= q + w; r++)
+                {
+                    if (r < 1 || r > all_npts(j) - 2)
+                        continue;
+                    ijk(j) = r - 1;
+                    size_t i0 = dom_iter.ijk_idx(ijk);
+                    ijk(j) = r;
+                    size_t i1 = dom_iter.ijk_idx(ijk);
+                    ijk(j) = r + 1;
+                    size_t i2 = dom_iter.ijk_idx(ijk);
+                    for (auto c = mfa_data.min_dim; c <= mfa_data.max_dim; c++)
+                    {
+                        T d2 = fabs(input.domain(i2, c) - 2 * input.domain(i1, c) + input.domain(i0, c)) / ext(c);
+                        max_steep = std::max(max_steep, d2);
+                    }
+                }
+                hyper_iter.incr_iter();
+            }
+            return max_steep;
+        }
+
+        // moves interior edges of candidate tensors outward (within the parent) away from steep input data,
+        // so that the blending region between child and parent does not lie on a sharp feature
+        // edges only grow, so the candidate still covers all knots that were inserted
+        void AdjustEdgesAvoidSteep(
+                vector<TensorProduct<T>>&   new_tensors,                // candidate tensors
+                const VectorX<T>&           extents,                    // extents for normalizing (size 0: do not normalize)
+                T                           err_limit,                  // normalized error limit
+                int                         pad,                        // padding per side
+                int                         edge_pad)                   // extra padding per side at global edge
+        {
+            VectorX<T>  ext     = extents.size() ? extents : VectorX<T>::Ones(input.pt_dim);
+            auto metric = [&](const TensorProduct<T>& t, int j, KnotIdx K) -> T { return EdgeSteepness(t, j, K, ext); };
+            AdjustEdges(new_tensors, metric, MFA_EDGE_STEEP_FACTOR * err_limit, pad, edge_pad, "gradient");
+        }
+
+#endif  // MFA_EDGE_AVOID_GRADIENT
 
 #ifdef MFA_DEBUG_ADAPTIVE
         // debug: decode all input points and report true global max error, the worst point,
