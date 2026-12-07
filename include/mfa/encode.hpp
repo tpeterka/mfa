@@ -3290,27 +3290,6 @@ namespace mfa
 #ifndef MFA_RESOLVE_LAMBDA
 #define MFA_RESOLVE_LAMBDA      1e-6    // Tikhonov lambda relative to mean diagonal of N^T N
 #endif
-#ifndef MFA_RESOLVE_IRLS_ITERS
-#define MFA_RESOLVE_IRLS_ITERS  5       // max reweighting iterations
-#endif
-#ifndef MFA_RESOLVE_IRLS_THRESH
-#define MFA_RESOLVE_IRLS_THRESH 1.0     // reweight fit pts with error > thresh * err_limit
-#endif
-#ifndef MFA_RESOLVE_IRLS_POW
-#define MFA_RESOLVE_IRLS_POW    1       // weight multiplier (err / (thresh * err_limit))^pow per iteration
-#endif
-#ifndef MFA_RESOLVE_IRLS_WMAX
-#define MFA_RESOLVE_IRLS_WMAX   1e4     // cap on row weight
-#endif
-#ifndef MFA_RESOLVE_SCORE
-#define MFA_RESOLVE_SCORE       0       // IRLS / line search candidate ranking: 0 max err first, 1 number of bad pts first
-#endif
-#ifndef MFA_RESOLVE_LAMBDA_MAX
-#define MFA_RESOLVE_LAMBDA_MAX  1e-1    // upper limit of lambda (relative to mean diagonal) when raised by MFA_RESOLVE_COND_MAX
-#endif
-#ifndef MFA_RESOLVE_LINESEARCH_STEPS
-#define MFA_RESOLVE_LINESEARCH_STEPS 20 // number of alpha values tried in (0, 1]
-#endif
 
         // decodes a point using only the control points of one tensor and the knots of that tensor (its own level)
         // used for diagnosing how well the parent alone represents its level
@@ -3721,173 +3700,12 @@ namespace mfa
                     fmt::print(stderr, "WARNING: ResolveParentBands: factorization failed for parent {}, skipping\n", par_idx);
                     continue;
                 }
-#ifdef MFA_RESOLVE_COND_MAX
-                // increase lambda by 10x until the conditioning estimate max|D| / min|D| of the LDLT factorization is at
-                // most MFA_RESOLVE_COND_MAX (or lambda reaches MFA_RESOLVE_LAMBDA_MAX relative to the mean diagonal)
-                {
-                    int nraise = 0;
-                    T cond0 = solver.vectorD().cwiseAbs().maxCoeff() / solver.vectorD().cwiseAbs().minCoeff();
-                    T cond  = cond0;
-                    while (cond > MFA_RESOLVE_COND_MAX && lambda * 10.0 <= MFA_RESOLVE_LAMBDA_MAX * diag_mean)
-                    {
-                        NtN    += 9.0 * lambda * I;                      // lambda -> 10 lambda
-                        lambda *= 10.0;
-                        solver.compute(NtN);
-                        if (solver.info() != Eigen::Success)
-                            break;
-                        cond = solver.vectorD().cwiseAbs().maxCoeff() / solver.vectorD().cwiseAbs().minCoeff();
-                        nraise++;
-                    }
-                    if (solver.info() != Eigen::Success)
-                    {
-                        fmt::print(stderr, "WARNING: ResolveParentBands: factorization failed for parent {}, skipping\n", par_idx);
-                        continue;
-                    }
-#ifdef MFA_DEBUG_ADAPTIVE
-                    if (nraise)
-                        fmt::print(stderr, "[DEBUG_ADAPTIVE]     cond {:.3e} > {:.1e}: raised lambda {} times to {:.3e} (rel {:.1e}), cond {:.3e}\n",
-                                cond0, (T)MFA_RESOLVE_COND_MAX, nraise, lambda, lambda / diag_mean, cond);
-#endif
-                }
-#endif
-
                 MatrixX<T> dP = solver.solve(rhs);
                 if (solver.info() != Eigen::Success)
                 {
                     fmt::print(stderr, "WARNING: ResolveParentBands: solve failed for parent {}, skipping\n", par_idx);
                     continue;
                 }
-
-#if defined(MFA_RESOLVE_IRLS) || defined(MFA_RESOLVE_LINESEARCH)
-                // normalized max-over-coordinates error of each fit point for residual matrix M
-                auto row_errs = [&](const MatrixX<T>& M, VectorX<T>& e)
-                {
-                    e.resize(nfit);
-                    for (auto r = 0; r < nfit; r++)
-                    {
-                        T m = 0.0;
-                        for (auto j = 0; j < pdim; j++)
-                            m = std::max(m, fabs(M(r, j)) / ext(mfa_data.min_dim + j));
-                        e(r) = m;
-                    }
-                };
-                VectorX<T> e0;                                          // errors at fit pts before the re-solve
-                row_errs(R, e0);
-                // max err and number of bad pts (err > err_limit) of a candidate
-                auto score = [&](const VectorX<T>& e, T& emax, size_t& nbad)
-                {
-                    emax = 0.0;
-                    nbad = 0;
-                    for (auto r = 0; r < nfit; r++)
-                    {
-                        emax = std::max(emax, e(r));
-                        if (e(r) > err_limit)
-                            nbad++;
-                    }
-                };
-                // whether candidate (m, nb) is better than (best_m, best_nb)
-                // MFA_RESOLVE_SCORE 0: max err first, then number of bad pts; 1: number of bad pts first, then max err
-                auto better = [&](T m, size_t nb, T best_m, size_t best_nb)
-                {
-#if MFA_RESOLVE_SCORE == 1
-                    return nb < best_nb || (nb == best_nb && m < best_m);
-#else
-                    return m < best_m || (m == best_m && nb < best_nb);
-#endif
-                };
-#endif
-
-#ifdef MFA_RESOLVE_IRLS
-                // iteratively reweighted least squares: increase the weight of fit points whose error after the
-                // previous solve exceeds MFA_RESOLVE_IRLS_THRESH * err_limit, pushing the solution from minimizing the
-                // sum of squares toward minimizing the max error; keep the best iterate by (max err, number of bad pts)
-                {
-                    VectorX<T> e;
-                    row_errs(R - N * dP, e);
-                    T best_max;
-                    size_t best_nbad;
-                    score(e, best_max, best_nbad);
-                    MatrixX<T> best_dP  = dP;
-                    int best_it         = 0;
-                    VectorX<T> w        = VectorX<T>::Ones(nfit);       // row weights
-                    T thresh            = MFA_RESOLVE_IRLS_THRESH * err_limit;
-                    int it;
-                    for (it = 1; it <= MFA_RESOLVE_IRLS_ITERS; it++)
-                    {
-                        bool changed = false;
-                        for (auto r = 0; r < nfit; r++)
-                        {
-                            if (e(r) > thresh)
-                            {
-                                w(r) = std::min(w(r) * pow(e(r) / thresh, (T)MFA_RESOLVE_IRLS_POW), (T)MFA_RESOLVE_IRLS_WMAX);
-                                changed = true;
-                            }
-                        }
-                        if (!changed)
-                            break;
-                        SparseMatrixX<T> Nt     = N.transpose();
-                        SparseMatrixX<T> NtW    = Nt * w.asDiagonal();
-                        SparseMatrixX<T> A      = NtW * N;
-                        A += lambda * I;
-                        Eigen::SimplicialLDLT<SparseMatrixX<T>> wsolver;    // separate solver keeps the unweighted factors
-                        wsolver.compute(A);
-                        if (wsolver.info() != Eigen::Success)
-                            break;
-                        MatrixX<T> dPw = wsolver.solve(NtW * R);
-                        if (wsolver.info() != Eigen::Success)
-                            break;
-                        row_errs(R - N * dPw, e);
-                        T m;
-                        size_t nb;
-                        score(e, m, nb);
-                        if (better(m, nb, best_max, best_nbad))
-                        {
-                            best_max    = m;
-                            best_nbad   = nb;
-                            best_dP     = dPw;
-                            best_it     = it;
-                        }
-                    }
-                    dP = best_dP;
-#ifdef MFA_DEBUG_ADAPTIVE
-                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     IRLS: {} iterations, best iterate {} max err {:.3e} bad {}\n",
-                            it - 1, best_it, best_max, best_nbad);
-#endif
-                }
-#endif  // MFA_RESOLVE_IRLS
-
-#ifdef MFA_RESOLVE_LINESEARCH
-                // step length safeguard: scale dP by alpha in [0, 1] minimizing (max err, number of bad pts) at the fit pts;
-                // decode is linear in the control points, so the residual for alpha * dP is R - alpha * N dP
-                // alpha = 0 (no update) is a candidate, so the re-solve never increases the max error at the fit pts
-                {
-                    MatrixX<T> NdP = N * dP;
-                    T best_max;
-                    size_t best_nbad;
-                    score(e0, best_max, best_nbad);
-                    T best_alpha = 0.0;
-                    VectorX<T> e;
-                    for (auto s = 1; s <= MFA_RESOLVE_LINESEARCH_STEPS; s++)
-                    {
-                        T alpha = (T)s / MFA_RESOLVE_LINESEARCH_STEPS;
-                        row_errs(R - alpha * NdP, e);
-                        T m;
-                        size_t nb;
-                        score(e, m, nb);
-                        if (better(m, nb, best_max, best_nbad))
-                        {
-                            best_max    = m;
-                            best_nbad   = nb;
-                            best_alpha  = alpha;
-                        }
-                    }
-                    dP *= best_alpha;
-#ifdef MFA_DEBUG_ADAPTIVE
-                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     line search: alpha {:.3f} max err {:.3e} bad {}\n",
-                            best_alpha, best_max, best_nbad);
-#endif
-                }
-#endif  // MFA_RESOLVE_LINESEARCH
 
 #ifdef MFA_DEBUG_ADAPTIVE
                 MatrixX<T> par_old_ctrl = par.ctrl_pts;
@@ -4032,32 +3850,6 @@ namespace mfa
                                 max_dp_newbad = std::max(max_dp_newbad, dp_col(e.first));
                     }
 
-                    // step length safeguard preview (option A): max error at fit pts for alpha * dP
-                    MatrixX<T> NdP = N * dP;
-                    T best_alpha = 0.0, best_max = max_b;
-                    size_t best_newbad = 0;
-                    for (auto s = 1; s <= 20; s++)
-                    {
-                        T alpha = s / 20.0;
-                        T m = 0.0;
-                        size_t nb = 0;
-                        for (auto r = 0; r < nfit; r++)
-                        {
-                            T e = 0.0;
-                            for (auto j = 0; j < pdim; j++)
-                                e = std::max(e, fabs(R(r, j) - alpha * NdP(r, j)) / ext(mfa_data.min_dim + j));
-                            m = std::max(m, e);
-                            if (nerr(R, r) <= err_limit && e > err_limit)
-                                nb++;
-                        }
-                        if (m < best_max)
-                        {
-                            best_max    = m;
-                            best_alpha  = alpha;
-                            best_newbad = nb;
-                        }
-                    }
-
                     fmt::print(stderr, "[DEBUG_ADAPTIVE]     coupling: min rel diag {:.3e}, cols rel diag < 1e-3: {} < 1e-2: {} < 1e-1: {} (of {}); LDLT |D| max/min {:.3e}\n",
                             min_rel, nweak3, nweak2, nweak1, nfree, dmax / dmin);
                     fmt::print(stderr, "[DEBUG_ADAPTIVE]     max |dP| well-coupled cols {:.3e}, weak cols {:.3e}; max |dP| touching newly bad pts {:.3e}\n",
@@ -4069,8 +3861,6 @@ namespace mfa
                                 n, dp_col(f), free_cps[f].first == par_idx ? "parent" : fmt::format("child {}", free_cps[f].first),
                                 fmt::join(free_anchors[f], ","), diag0(f) / diag_mean, nnz_col[f], maxN_col(f));
                     }
-                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     line search preview: best alpha {:.2f} max err {:.3e} (alpha 1: {:.3e}) newly bad {}\n",
-                            best_alpha, best_max, max_a, best_newbad);
                 }
 #endif
             }   // parents
@@ -4336,7 +4126,7 @@ namespace mfa
 #ifdef MFA_EDGE_AVOID_GRADIENT
 
 #ifndef MFA_EDGE_STEEP_FACTOR
-#define MFA_EDGE_STEEP_FACTOR   1.0     // edge is steep if normalized 2nd difference of input > factor * err_limit
+#define MFA_EDGE_STEEP_FACTOR   2.0     // edge is steep if normalized 2nd difference of input > factor * err_limit
 #endif
 
         // steepness of input data near the edge of a candidate tensor

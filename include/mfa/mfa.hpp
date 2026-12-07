@@ -55,8 +55,9 @@
 // #define MFA_SPLIT_NEIGHBOR
 
 // adaptive refinement: move interior edges of new child tensors outward (within the parent) away from steep input data
-// (normalized 2nd difference > MFA_EDGE_STEEP_FACTOR * err_limit near the edge), up to MFA_EDGE_MAX_SHIFT parent knots
-// #define MFA_EDGE_AVOID_GRADIENT
+// (normalized 2nd difference > MFA_EDGE_STEEP_FACTOR * err_limit near the edge, default factor 2),
+// up to MFA_EDGE_MAX_SHIFT parent knots
+#define MFA_EDGE_AVOID_GRADIENT
 
 // adaptive refinement: move interior edges of new child tensors outward (within the parent) away from input points
 // where the current (parent level) model error is high (> MFA_EDGE_ERR_FACTOR * err_limit within p + 1 input points
@@ -71,24 +72,7 @@
 //   MFA_RESOLVE_BAND_WIDTH: parent band width in parent knots (default p)
 //   MFA_RESOLVE_CHILD_BAND: child band width in child knots (default p; 0 = parent band only)
 //   MFA_RESOLVE_LAMBDA:     lambda relative to mean diagonal of N^T N (default 1e-6)
-// #define MFA_RESOLVE_PARENT_BAND
-
-// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): iteratively reweighted least squares, increasing the
-// weight of fit points with error > MFA_RESOLVE_IRLS_THRESH * err_limit (default 1.0) by (err / thresh)^MFA_RESOLVE_IRLS_POW
-// (default 1, capped at MFA_RESOLVE_IRLS_WMAX = 1e4) for up to MFA_RESOLVE_IRLS_ITERS (default 5) iterations,
-// keeping the iterate with the lowest max error (then fewest bad points) at the fit points
-// (MFA_RESOLVE_SCORE = 1 ranks by fewest bad points first)
-// #define MFA_RESOLVE_IRLS
-
-// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): scale the correction dP by alpha in [0, 1]
-// (MFA_RESOLVE_LINESEARCH_STEPS = 20 values) minimizing the max error (then number of bad points) at the fit points;
-// alpha = 0 is allowed, so the re-solve never increases the max error at the fit points
-// #define MFA_RESOLVE_LINESEARCH
-
-// parent band re-solve option (requires MFA_RESOLVE_PARENT_BAND): if the conditioning estimate max|D| / min|D| of the
-// LDLT factorization of N^T N + lambda I exceeds this value, raise lambda 10x at a time (up to MFA_RESOLVE_LAMBDA_MAX,
-// default 1e-1 relative to the mean diagonal) until it does not
-// #define MFA_RESOLVE_COND_MAX 1e4
+#define MFA_RESOLVE_PARENT_BAND
 
 // for debugging adaptive refinement: print refinement statistics and global error after each level
 // #define MFA_DEBUG_ADAPTIVE
