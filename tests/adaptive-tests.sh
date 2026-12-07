@@ -24,7 +24,7 @@ cd build/examples/encode/analytical
 
 # gridded
 
-cd build/examples/encode/gridded
+cd build/examples/encode/grid
 
 # 2d S3D
 ./gridded_2d --adaptive 1 -d 3 -q 2 -p 1 -i s3d_2d_slice -v 20 -e 1e-2 -f /Users/tpeterka/datasets/flame/6_small.xyz
