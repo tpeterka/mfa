@@ -1269,29 +1269,8 @@ namespace mfa
             T B_sum = 0.0;                                                          // sum of multidim basis function products
             T w_sum = 0.0;                                                          // sum of control point weights
                                                                                     //
-            // compute range of anchors covering decoded point
-            vector<vector<KnotIdx>> anchors(dom_dim);                               // (global) anchors of local support of param point
-            TensorIdx found_idx = tmesh.anchors(param, anchors);
-
-            // debug
-//             if (fabs(param(0) - 0.316456) < 0.001 && fabs(param(1) - 0.189873) < 0.001)
-//                 fmt::print(stderr, "VolPt_tmesh(): param [{}] anchors[0] [{}] anchors[1] [{}]\n",
-//                         param.transpose(), fmt::join(anchors[0], ","), fmt::join(anchors[1], ","));
-
-            // (global) extents of original anchors expanded for adjacent tensors
-            vector<vector<KnotIdx>> anchor_extents(dom_dim);
-            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
-            bool changed = tmesh.expand_anchors(anchors, found_idx, anchor_extents);
-
-            // check anchor extents for global edges
-            for (auto i = 0; i < dom_dim; i++)
-            {
-                if (anchor_extents[i][0] < (p(i) + 1) / 2)
-                    anchor_extents[i][0] = (p(i) + 1) / 2;
-
-                if (anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
-                    anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-            }
+            // the control points of each tensor that can contribute at param are chosen from the tensor's own knots
+            // (TensorCtrlRange), and each control point is used only by the tensor that owns its anchor (OwnsAnchor)
 
             // debug
             if (timing)
@@ -1304,108 +1283,20 @@ namespace mfa
             {
                 const TensorProduct<T>& t = tmesh.tensor_prods[k];
 
-                vector<KnotIdx> min_anchor(dom_dim);                                // in global index space
-                vector<KnotIdx> max_anchor(dom_dim);                                // in global index space
                 VectorXi        sub_starts(dom_dim);
                 VectorXi        sub_ends(dom_dim);
                 VectorXi        sub_sizes(dom_dim);
                 VectorXi        ijk(dom_dim);                                       // multidim index
 
-                // skip entire tensor if it's not the deepest one containing all combinations of min_anchor, max_anchor
-                VectorXi npts(dom_dim);                                            // 2 points in each dim of vol iterator over min_,max_anchor
-                for (auto j = 0; j < dom_dim; j++)
-                {
-                    min_anchor[j] = anchor_extents[j].front();
-                    max_anchor[j] = anchor_extents[j].back();
-                    npts(j)       = 2;
-                }
-                VolIterator     iter(npts);
-                vector<KnotIdx> target(dom_dim);                                    // multidim target in index space
-                VectorX<T>      target_param(dom_dim);                              // multidim target in parameter space
-                bool            skip = true;
-                vector<TensorIdx>   found_idxs;
-                while(!iter.done())
-                {
-                    ijk = iter.idx_dim();
-                    for (auto i = 0; i < dom_dim; i++)
-                    {
-                        if (ijk(i) == 0)
-                            target[i] = min_anchor[i];
-                        else
-                            target[i] = max_anchor[i];
-                        target_param(i) = all_knots[i][target[i]];
-                    }
-                    if (tmesh.find_tensor(target_param) == k)
-                    {
-                        skip = false;
-                        break;
-                    }
-                    iter.incr_iter();
-                }
-                if (skip)
-                    continue;
-
                 // debug
                 if (timing)
                     t2 = MPI_Wtime();
 
-#ifdef MFA_EXACT_TMESH_DECODE
-                bool in_range = TensorCtrlRange(t, param, sub_starts, sub_ends);
-                if (!in_range)
+                // range of control points of the tensor whose basis functions can be nonzero at param
+                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
                     continue;
                 for (auto i = 0; i < dom_dim; i++)
                     sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-#else
-                // iterate over only the relevant control points
-                for (auto i = 0; i < dom_dim; i++)
-                {
-                    // min_anchor
-                    min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
-                    if (t.knot_mins[i] == 0 && min_anchor[i] < (p(i) + 1) / 2)
-                        min_anchor[i] = (p(i) + 1) / 2;
-
-                    // max_anchor
-                    if (p(i) % 2 == 0)
-                    {
-                        max_anchor[i] = t.knot_maxs[i] - 1 < anchor_extents[i][1] ? t.knot_maxs[i] - 1 : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2 - 1)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 2;
-                    }
-                    else
-                    {
-                        max_anchor[i] = t.knot_maxs[i] < anchor_extents[i][1] ? t.knot_maxs[i] : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-                    }
-                }
-
-                bool found_starts, found_ends;
-                sub_starts  = tmesh.anchor_ctrl_pt_ijk(t, min_anchor, found_starts, false);         // local to the tensor
-                sub_ends    = tmesh.anchor_ctrl_pt_ijk(t, max_anchor, found_ends, false);           // local to the tensor
-
-                if (!found_starts && !found_ends)
-                    continue;
-
-                // debug
-//                 if (k == 3)
-//                 {
-//                     fmt::print(stderr, "VolPt_tmesh: param [{}, {}], min_anchor [{}] max_anchor [{}]\n",
-//                             param(0), param(1), fmt::join(min_anchor, ","), fmt::join(max_anchor, ","));
-//                     fmt::print(stderr, "VolPt_tmesh: param [{}, {}], anchors[0] [{}] anchors[1][{}]\n",
-//                             param(0), param(1), fmt::join(anchors[0], ","), fmt::join(anchors[1], ","));
-//                     fmt::print(stderr, "VolPt_tmesh: param [{}, {}]\n", param(0), param(1));
-//                 }
-
-                for (auto i = 0; i < dom_dim; i++)
-                {
-                    // it's possible to ask for an anchor not in the tensor, in which case clamp the sub_ends
-                    if (!found_starts)
-                        sub_starts(i) = 0;
-                    if (!found_ends || sub_ends(i) >= t.nctrl_pts(i))
-                        sub_ends(i) = t.nctrl_pts(i) - 1;
-                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-                }
-#endif  // MFA_EXACT_TMESH_DECODE
 
                 VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);      // iterator over control points in the current tensor
                 vector<KnotIdx> ctrl_anchor(dom_dim);                               // anchor of control point in (global, ie, over all tensors) index space
@@ -1417,6 +1308,13 @@ namespace mfa
                     vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
                     tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
                     size_t idx = vol_iterator1.ijk_idx(ijk);
+
+                    // skip control point if its anchor is owned by a deeper tensor (one blending function per anchor)
+                    if (!OwnsAnchor(k, ctrl_anchor))
+                    {
+                        vol_iterator1.incr_iter();
+                        continue;
+                    }
 
                     // intersect tmesh lines to get local knot indices in all directions
                     tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
@@ -1461,7 +1359,25 @@ namespace mfa
             }
         }
 
-#ifdef MFA_EXACT_TMESH_DECODE
+        // whether tensor t_idx owns the control point with the given anchor, ie, is the deepest tensor containing the anchor
+        // (last tensor in the knot->tensors hash map, which lists tensors in increasing depth)
+        //
+        // a parent tensor keeps its control points after children are added, so an anchor inside a child can have a
+        // control point in both the parent and the child. Both have the same local knot vector (knot_intersections depends
+        // only on the anchor and the t-mesh), ie, the same blending function, so including both counts that blending
+        // function twice with different control points. The decoded point is then a blend of the stale parent control
+        // point and the child control point, and the sum of the basis functions is not 1. The child solve
+        // (LocalSolveOverlaysConstraints) already uses only the owned control points of ancestors as constraints, so
+        // the decoder must use the same rule to evaluate the basis the child was fit with.
+        bool OwnsAnchor(
+                TensorIdx               t_idx,
+                const vector<KnotIdx>&  anchor) const
+        {
+            vector<TensorIdx> owners;
+            if (!mfa_data.tmesh.lookup_tensor(anchor, owners) || owners.empty())
+                return true;                                                        // not hashed (should not happen): keep
+            return owners.back() == t_idx;
+        }
 
         // range of control points of tensor t (local multidim indices) whose basis functions can be nonzero at param
         // computed only from param and the knots of t (and of tensor 0), so it does not depend on knots inserted by
@@ -1564,8 +1480,6 @@ namespace mfa
             return true;
         }
 
-#endif  // MFA_EXACT_TMESH_DECODE
-
 #ifdef MFA_RESOLVE_PARENT_BAND
 
         // one control point contribution to a decoded point
@@ -1593,100 +1507,19 @@ namespace mfa
             contribs.clear();
             B_sum = 0.0;
 
-            vector<vector<KnotIdx>> anchors(dom_dim);
-            TensorIdx found_idx = tmesh.anchors(param, anchors);
-
-            vector<vector<KnotIdx>> anchor_extents(dom_dim);
-            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
-            tmesh.expand_anchors(anchors, found_idx, anchor_extents);
-
-            for (auto i = 0; i < dom_dim; i++)
-            {
-                if (anchor_extents[i][0] < (p(i) + 1) / 2)
-                    anchor_extents[i][0] = (p(i) + 1) / 2;
-                if (anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
-                    anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-            }
-
             for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
             {
                 const TensorProduct<T>& t = tmesh.tensor_prods[k];
 
-                vector<KnotIdx> min_anchor(dom_dim);
-                vector<KnotIdx> max_anchor(dom_dim);
                 VectorXi        sub_starts(dom_dim);
                 VectorXi        sub_ends(dom_dim);
                 VectorXi        sub_sizes(dom_dim);
                 VectorXi        ijk(dom_dim);
 
-                // skip entire tensor if it's not the deepest one containing any corner of the anchor extents
-                VectorXi npts(dom_dim);
-                for (auto j = 0; j < dom_dim; j++)
-                {
-                    min_anchor[j] = anchor_extents[j].front();
-                    max_anchor[j] = anchor_extents[j].back();
-                    npts(j)       = 2;
-                }
-                VolIterator     iter(npts);
-                VectorX<T>      target_param(dom_dim);
-                bool            skip = true;
-                while (!iter.done())
-                {
-                    ijk = iter.idx_dim();
-                    for (auto i = 0; i < dom_dim; i++)
-                        target_param(i) = all_knots[i][ijk(i) == 0 ? min_anchor[i] : max_anchor[i]];
-                    if (tmesh.find_tensor(target_param) == k)
-                    {
-                        skip = false;
-                        break;
-                    }
-                    iter.incr_iter();
-                }
-                if (skip)
-                    continue;
-
-#ifdef MFA_EXACT_TMESH_DECODE
                 if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
                     continue;
                 for (auto i = 0; i < dom_dim; i++)
                     sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-#else
-                for (auto i = 0; i < dom_dim; i++)
-                {
-                    min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
-                    if (t.knot_mins[i] == 0 && min_anchor[i] < (p(i) + 1) / 2)
-                        min_anchor[i] = (p(i) + 1) / 2;
-
-                    if (p(i) % 2 == 0)
-                    {
-                        max_anchor[i] = t.knot_maxs[i] - 1 < anchor_extents[i][1] ? t.knot_maxs[i] - 1 : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2 - 1)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 2;
-                    }
-                    else
-                    {
-                        max_anchor[i] = t.knot_maxs[i] < anchor_extents[i][1] ? t.knot_maxs[i] : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-                    }
-                }
-
-                bool found_starts, found_ends;
-                sub_starts  = tmesh.anchor_ctrl_pt_ijk(t, min_anchor, found_starts, false);
-                sub_ends    = tmesh.anchor_ctrl_pt_ijk(t, max_anchor, found_ends, false);
-
-                if (!found_starts && !found_ends)
-                    continue;
-
-                for (auto i = 0; i < dom_dim; i++)
-                {
-                    if (!found_starts)
-                        sub_starts(i) = 0;
-                    if (!found_ends || sub_ends(i) >= t.nctrl_pts(i))
-                        sub_ends(i) = t.nctrl_pts(i) - 1;
-                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-                }
-#endif  // MFA_EXACT_TMESH_DECODE
 
                 VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
                 vector<KnotIdx> ctrl_anchor(dom_dim);
@@ -1697,6 +1530,12 @@ namespace mfa
                     vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
                     tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
                     size_t idx = vol_iterator1.ijk_idx(ijk);
+
+                    if (!OwnsAnchor(k, ctrl_anchor))                                // same rule as VolPt_tmesh
+                    {
+                        vol_iterator1.incr_iter();
+                        continue;
+                    }
 
                     tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
 
@@ -1737,113 +1576,27 @@ namespace mfa
             // knot index to value helper, for printing
             auto kv = [&](int dim, KnotIdx k) { return fmt::format("{}({:.5f})", k, all_knots[dim][k]); };
 
-            vector<vector<KnotIdx>> anchors(dom_dim);
-            TensorIdx found_idx = tmesh.anchors(param, anchors);
-            for (auto i = 0; i < dom_dim; i++)
-            {
-                string s;
-                for (auto a : anchors[i])
-                    s += kv(i, a) + " ";
-                lines.push_back(fmt::format("found tensor {} anchors dim {}: {}", found_idx, i, s));
-            }
-
-            vector<vector<KnotIdx>> anchor_extents(dom_dim);
-            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
-            tmesh.expand_anchors(anchors, found_idx, anchor_extents);
-            for (auto i = 0; i < dom_dim; i++)
-            {
-                if (anchor_extents[i][0] < (p(i) + 1) / 2)
-                    anchor_extents[i][0] = (p(i) + 1) / 2;
-                if (anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
-                    anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-                lines.push_back(fmt::format("anchor extents dim {}: {} - {}", i, kv(i, anchor_extents[i][0]), kv(i, anchor_extents[i][1])));
-            }
+            lines.push_back(fmt::format("deepest tensor at param: {}", tmesh.find_tensor(param)));
 
             T B_sum = 0.0;
             for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
             {
                 const TensorProduct<T>& t = tmesh.tensor_prods[k];
 
-                vector<KnotIdx> min_anchor(dom_dim);
-                vector<KnotIdx> max_anchor(dom_dim);
                 VectorXi        sub_starts(dom_dim);
                 VectorXi        sub_ends(dom_dim);
                 VectorXi        sub_sizes(dom_dim);
                 VectorXi        ijk(dom_dim);
 
-                VectorXi npts(dom_dim);
-                for (auto j = 0; j < dom_dim; j++)
+                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
                 {
-                    min_anchor[j] = anchor_extents[j].front();
-                    max_anchor[j] = anchor_extents[j].back();
-                    npts(j)       = 2;
-                }
-                VolIterator     iter(npts);
-                VectorX<T>      target_param(dom_dim);
-                bool            skip = true;
-                string          corners;
-                while (!iter.done())
-                {
-                    ijk = iter.idx_dim();
-                    for (auto i = 0; i < dom_dim; i++)
-                        target_param(i) = all_knots[i][ijk(i) == 0 ? min_anchor[i] : max_anchor[i]];
-                    TensorIdx ft = tmesh.find_tensor(target_param);
-                    corners += fmt::format("{} ", ft);
-                    if (ft == k)
-                    {
-                        skip = false;
-                        break;
-                    }
-                    iter.incr_iter();
-                }
-                if (skip)
-                {
-                    lines.push_back(fmt::format("tensor {} (level {}): skipped, corner tensors {}", k, t.level, corners));
+                    lines.push_back(fmt::format("tensor {} (level {}): no control points in range", k, t.level));
                     continue;
                 }
-
+                lines.push_back(fmt::format("tensor {} (level {}): sub_starts [{}] sub_ends [{}] nctrl [{}]",
+                            k, t.level, fmt::join(sub_starts, ","), fmt::join(sub_ends, ","), fmt::join(t.nctrl_pts, ",")));
                 for (auto i = 0; i < dom_dim; i++)
-                {
-                    min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
-                    if (t.knot_mins[i] == 0 && min_anchor[i] < (p(i) + 1) / 2)
-                        min_anchor[i] = (p(i) + 1) / 2;
-                    if (p(i) % 2 == 0)
-                    {
-                        max_anchor[i] = t.knot_maxs[i] - 1 < anchor_extents[i][1] ? t.knot_maxs[i] - 1 : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2 - 1)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 2;
-                    }
-                    else
-                    {
-                        max_anchor[i] = t.knot_maxs[i] < anchor_extents[i][1] ? t.knot_maxs[i] : anchor_extents[i][1];
-                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2)
-                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-                    }
-                }
-
-#ifdef MFA_EXACT_TMESH_DECODE
-                bool found_starts = TensorCtrlRange(t, param, sub_starts, sub_ends);
-                bool found_ends   = found_starts;
-#else
-                bool found_starts, found_ends;
-                sub_starts  = tmesh.anchor_ctrl_pt_ijk(t, min_anchor, found_starts, false);
-                sub_ends    = tmesh.anchor_ctrl_pt_ijk(t, max_anchor, found_ends, false);
-#endif
-                lines.push_back(fmt::format("tensor {} (level {}): min_anchor [{}] max_anchor [{}] found {} {} sub_starts [{}] sub_ends [{}] nctrl [{}]",
-                            k, t.level, fmt::join(min_anchor, ","), fmt::join(max_anchor, ","), found_starts, found_ends,
-                            fmt::join(sub_starts, ","), fmt::join(sub_ends, ","), fmt::join(t.nctrl_pts, ",")));
-
-                if (!found_starts && !found_ends)
-                    continue;
-
-                for (auto i = 0; i < dom_dim; i++)
-                {
-                    if (!found_starts)
-                        sub_starts(i) = 0;
-                    if (!found_ends || sub_ends(i) >= t.nctrl_pts(i))
-                        sub_ends(i) = t.nctrl_pts(i) - 1;
                     sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-                }
 
                 VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
                 vector<KnotIdx> ctrl_anchor(dom_dim);
@@ -1854,6 +1607,11 @@ namespace mfa
                     vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
                     tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
                     size_t idx = vol_iterator1.ijk_idx(ijk);
+                    if (!OwnsAnchor(k, ctrl_anchor))                                // same rule as VolPt_tmesh
+                    {
+                        vol_iterator1.incr_iter();
+                        continue;
+                    }
                     tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
 
                     T B = 1.0;

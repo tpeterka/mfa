@@ -1330,13 +1330,12 @@ namespace mfa
         // CAUTION: the extents are a heuristic, not exact. Each missing anchor widens the extents by one global knot index
         // per side in every dimension. Global knot indices include knots inserted by unrelated tensors anywhere in the domain,
         // so the same number of steps can cover a smaller range in parameter space as refinement proceeds. Do not use the
-        // extents to determine the control points with nonzero support at a point; use Decoder::TensorCtrlRange for that
-        // (MFA_EXACT_TMESH_DECODE).
+        // extents to determine the control points with nonzero support at a point; use Decoder::TensorCtrlRange for that.
         // Requires the knot->tensor hash maps to be current (rebuild with hash_all_tensors() after any knot insertion).
-        // The only current use is the decoder test that skips tensors whose control points are retired under a deeper
-        // tensor. This choice is part of the overlay design; replacing the expansion with exact t-mesh line steps was tested
-        // and did not change results. (Encoder::ConsCtrlPtMat formerly used the extents to skip constraint control points,
-        // which silently dropped some with nonzero basis functions; it now uses the exact support of each basis function.)
+        // Currently unused in the overlays path. The decoder formerly used the extents to choose control point ranges and
+        // to skip tensors whose corners were not the deepest; both dropped control points with nonzero support. It now uses
+        // TensorCtrlRange and a per-control-point ownership test (Decoder::OwnsAnchor). Encoder::ConsCtrlPtMat formerly
+        // used the extents to skip constraint control points; it now uses the exact support of each basis function.
         bool expand_anchors(
                 const vector<vector<KnotIdx>>&  orig_anchors,               // original original anchors in all dims
                 TensorIdx                       t_idx,                      // original tensor product

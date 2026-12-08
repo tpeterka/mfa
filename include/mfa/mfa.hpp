@@ -82,13 +82,6 @@
 // at each stage (three extra full decodes per level)
 // #define MFA_DEBUG_STAGES
 
-// overlays t-mesh decoding: choose the control points of each tensor that contribute to a decoded point from the tensor's
-// own knots (TensorCtrlRange in decode.hpp) instead of the global anchor extents. The anchor extents are counted in
-// global knot indices, which shrink in parameter space when unrelated tensors insert knots, so unchanged tensors
-// silently lost control points with nonzero basis functions (e.g. B_sum 1.01 -> 0.85) and their decoded values changed
-// after later levels. Applies to VolPt_tmesh and VolPt_tmesh_contribs.
-#define MFA_EXACT_TMESH_DECODE
-
 #ifdef MFA_KOKKOS
 #include <Kokkos_Core.hpp>
 #endif

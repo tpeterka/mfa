@@ -5792,7 +5792,7 @@ namespace mfa
             }   // for all knots to be inserted
 
             // knot insertion shifted global knot indices; rebuild the knot->tensor hash maps so that lookups
-            // (used by anchors(), expand_anchors(), next_inter_dim()) are valid when decoding before new tensors are appended
+            // (used by lookup_tensor() in the decoder ownership test, knot_intersections(), next_inter_dim()) are valid when decoding before new tensors are appended
             tmesh.hash_all_tensors();
             tmesh.hash_all_tensors_dim();
 
