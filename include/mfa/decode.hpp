@@ -1280,6 +1280,7 @@ namespace mfa
 
             // (global) extents of original anchors expanded for adjacent tensors
             vector<vector<KnotIdx>> anchor_extents(dom_dim);
+            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
             bool changed = tmesh.expand_anchors(anchors, found_idx, anchor_extents);
 
             // check anchor extents for global edges
@@ -1348,6 +1349,13 @@ namespace mfa
                 if (timing)
                     t2 = MPI_Wtime();
 
+#ifdef MFA_EXACT_TMESH_DECODE
+                bool in_range = TensorCtrlRange(t, param, sub_starts, sub_ends);
+                if (!in_range)
+                    continue;
+                for (auto i = 0; i < dom_dim; i++)
+                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
+#else
                 // iterate over only the relevant control points
                 for (auto i = 0; i < dom_dim; i++)
                 {
@@ -1397,6 +1405,7 @@ namespace mfa
                         sub_ends(i) = t.nctrl_pts(i) - 1;
                     sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
                 }
+#endif  // MFA_EXACT_TMESH_DECODE
 
                 VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);      // iterator over control points in the current tensor
                 vector<KnotIdx> ctrl_anchor(dom_dim);                               // anchor of control point in (global, ie, over all tensors) index space
@@ -1452,6 +1461,111 @@ namespace mfa
             }
         }
 
+#ifdef MFA_EXACT_TMESH_DECODE
+
+        // range of control points of tensor t (local multidim indices) whose basis functions can be nonzero at param
+        // computed only from param and the knots of t (and of tensor 0), so it does not depend on knots inserted by
+        // unrelated tensors (replaces the anchor extents, which are widened by a fixed number of global knot indices and
+        // therefore shrink in parameter space whenever any other tensor inserts knots, dropping control points with
+        // nonzero support)
+        //
+        // inside t, all knots of t are t-mesh lines, so the local knot vector of anchor a (local knot index of t) lies
+        // within [kidx[a - h_lo], kidx[a + h_hi]] (odd p: anchor on a knot, h_lo = h_hi = (p + 1) / 2;
+        // even p: anchor at the start of a span, h_lo = p / 2, h_hi = p / 2 + 1); deeper tensors only add lines and
+        // shrink supports. The result is a superset: control points in the range without support at param evaluate to 0.
+        // Checked against a full scan of all control points on psinc3/4 q2/q3 and (sampled) s3d2d q2/q3: no misses.
+        // returns false if no control point of t can be nonzero at param
+        bool TensorCtrlRange(
+                const TensorProduct<T>& t,
+                const VectorX<T>&       param,
+                VectorXi&               sub_starts,                                 // (output) first control point in each dim
+                VectorXi&               sub_ends) const                             // (output) last control point in each dim
+        {
+            auto& dom_dim   = mfa_data.dom_dim;
+            auto& all_knots = mfa_data.tmesh.all_knots;
+            auto& p         = mfa_data.p;
+            auto& t0        = mfa_data.tmesh.tensor_prods[0];
+
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                auto& kidx  = t.knot_idxs[i];                                       // knots of t (global indices, sorted)
+                int last    = kidx.size() - 1;
+                int off     = t.knot_mins[i] == 0 ? (p(i) + 1) / 2 : 0;             // skipped anchors at global min edge
+                int h_lo    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2;                 // support half-widths in knots of t
+                int h_hi    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2 + 1;
+
+                // reject if param is beyond the support of all control points of t
+                // outside t, the knot lines of tensor 0 (covers the domain) are always present, so supports of control
+                // points of t extend at most m knots of tensor 0 beyond the edges of t (m = h_hi + 1, conservative)
+                if (t.level > 0)
+                {
+                    int m       = p(i) / 2 + 2;
+                    auto& k0    = t0.knot_idxs[i];
+                    T lo_edge   = all_knots[i][kidx[0]];
+                    T hi_edge   = all_knots[i][kidx[last]];
+                    if (param(i) < lo_edge)
+                    {
+                        // first knot of tensor 0 >= lo_edge, then back m
+                        long j = std::lower_bound(k0.begin(), k0.end(), lo_edge,
+                                [&](KnotIdx a, T v) { return all_knots[i][a] < v; }) - k0.begin();
+                        j = std::max(0L, j - m);
+                        if (param(i) < all_knots[i][k0[j]])
+                            return false;
+                    }
+                    if (param(i) > hi_edge)
+                    {
+                        // last knot of tensor 0 <= hi_edge, then forward m
+                        long j = std::upper_bound(k0.begin(), k0.end(), hi_edge,
+                                [&](T v, KnotIdx a) { return v < all_knots[i][a]; }) - k0.begin() - 1;
+                        j = std::min((long)k0.size() - 1, j + m);
+                        if (param(i) > all_knots[i][k0[j]])
+                            return false;
+                    }
+                }
+
+                // window of anchors (local knot indices of t) whose support can contain param
+                int a_min, a_max;
+                if (param(i) < all_knots[i][kidx[0]])                               // below t: anchors near min edge
+                {
+                    a_min = 0;
+                    a_max = h_lo - 1;
+                }
+                else if (param(i) > all_knots[i][kidx[last]])                       // above t: anchors near max edge
+                {
+                    a_min = last - h_hi + 1;
+                    a_max = last;
+                }
+                else
+                {
+                    // span [kidx[c], kidx[c + 1]] containing param (binary search, clamped to t)
+                    int lo = 0, hi = last;
+                    while (hi - lo > 1)
+                    {
+                        int mid = (lo + hi) / 2;
+                        if (all_knots[i][kidx[mid]] <= param(i))
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                    int c = std::min(lo, last - 1);
+                    if (param(i) == all_knots[i][kidx[c]] && c > 0)                 // on a knot: include span to the left
+                        a_min = c - h_hi;
+                    else
+                        a_min = c - h_hi + 1;
+                    a_max = c + h_lo;
+                }
+
+                // anchors to control point indices, clamped to t
+                sub_starts(i)   = std::max(0, a_min - off);
+                sub_ends(i)     = std::min((int)t.nctrl_pts(i) - 1, a_max - off);
+                if (sub_starts(i) > sub_ends(i))
+                    return false;
+            }
+            return true;
+        }
+
+#endif  // MFA_EXACT_TMESH_DECODE
+
 #ifdef MFA_RESOLVE_PARENT_BAND
 
         // one control point contribution to a decoded point
@@ -1483,6 +1597,7 @@ namespace mfa
             TensorIdx found_idx = tmesh.anchors(param, anchors);
 
             vector<vector<KnotIdx>> anchor_extents(dom_dim);
+            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
             tmesh.expand_anchors(anchors, found_idx, anchor_extents);
 
             for (auto i = 0; i < dom_dim; i++)
@@ -1530,6 +1645,12 @@ namespace mfa
                 if (skip)
                     continue;
 
+#ifdef MFA_EXACT_TMESH_DECODE
+                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
+                    continue;
+                for (auto i = 0; i < dom_dim; i++)
+                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
+#else
                 for (auto i = 0; i < dom_dim; i++)
                 {
                     min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
@@ -1565,6 +1686,7 @@ namespace mfa
                         sub_ends(i) = t.nctrl_pts(i) - 1;
                     sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
                 }
+#endif  // MFA_EXACT_TMESH_DECODE
 
                 VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
                 vector<KnotIdx> ctrl_anchor(dom_dim);
@@ -1598,6 +1720,166 @@ namespace mfa
         }
 
 #endif  // MFA_RESOLVE_PARENT_BAND
+
+#ifdef MFA_DEBUG_STAGES
+        // debug: trace of every step of VolPt_tmesh at one parameter point, as lines of text
+        // uses the same logic as VolPt_tmesh, but records all intermediate decisions
+        void DebugTraceVolPt(
+                const VectorX<T>&       param,
+                vector<string>&         lines) const
+        {
+            auto& dom_dim   = mfa_data.dom_dim;
+            auto& tmesh     = mfa_data.tmesh;
+            auto& all_knots = tmesh.all_knots;
+            auto& p         = mfa_data.p;
+
+            lines.clear();
+            // knot index to value helper, for printing
+            auto kv = [&](int dim, KnotIdx k) { return fmt::format("{}({:.5f})", k, all_knots[dim][k]); };
+
+            vector<vector<KnotIdx>> anchors(dom_dim);
+            TensorIdx found_idx = tmesh.anchors(param, anchors);
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                string s;
+                for (auto a : anchors[i])
+                    s += kv(i, a) + " ";
+                lines.push_back(fmt::format("found tensor {} anchors dim {}: {}", found_idx, i, s));
+            }
+
+            vector<vector<KnotIdx>> anchor_extents(dom_dim);
+            // NB: anchor_extents are approximate (see Overlays::expand_anchors); with MFA_EXACT_TMESH_DECODE used only for the tensor skip test
+            tmesh.expand_anchors(anchors, found_idx, anchor_extents);
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                if (anchor_extents[i][0] < (p(i) + 1) / 2)
+                    anchor_extents[i][0] = (p(i) + 1) / 2;
+                if (anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
+                    anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
+                lines.push_back(fmt::format("anchor extents dim {}: {} - {}", i, kv(i, anchor_extents[i][0]), kv(i, anchor_extents[i][1])));
+            }
+
+            T B_sum = 0.0;
+            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
+            {
+                const TensorProduct<T>& t = tmesh.tensor_prods[k];
+
+                vector<KnotIdx> min_anchor(dom_dim);
+                vector<KnotIdx> max_anchor(dom_dim);
+                VectorXi        sub_starts(dom_dim);
+                VectorXi        sub_ends(dom_dim);
+                VectorXi        sub_sizes(dom_dim);
+                VectorXi        ijk(dom_dim);
+
+                VectorXi npts(dom_dim);
+                for (auto j = 0; j < dom_dim; j++)
+                {
+                    min_anchor[j] = anchor_extents[j].front();
+                    max_anchor[j] = anchor_extents[j].back();
+                    npts(j)       = 2;
+                }
+                VolIterator     iter(npts);
+                VectorX<T>      target_param(dom_dim);
+                bool            skip = true;
+                string          corners;
+                while (!iter.done())
+                {
+                    ijk = iter.idx_dim();
+                    for (auto i = 0; i < dom_dim; i++)
+                        target_param(i) = all_knots[i][ijk(i) == 0 ? min_anchor[i] : max_anchor[i]];
+                    TensorIdx ft = tmesh.find_tensor(target_param);
+                    corners += fmt::format("{} ", ft);
+                    if (ft == k)
+                    {
+                        skip = false;
+                        break;
+                    }
+                    iter.incr_iter();
+                }
+                if (skip)
+                {
+                    lines.push_back(fmt::format("tensor {} (level {}): skipped, corner tensors {}", k, t.level, corners));
+                    continue;
+                }
+
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    min_anchor[i]   = t.knot_mins[i] > anchor_extents[i][0] ? t.knot_mins[i] : anchor_extents[i][0];
+                    if (t.knot_mins[i] == 0 && min_anchor[i] < (p(i) + 1) / 2)
+                        min_anchor[i] = (p(i) + 1) / 2;
+                    if (p(i) % 2 == 0)
+                    {
+                        max_anchor[i] = t.knot_maxs[i] - 1 < anchor_extents[i][1] ? t.knot_maxs[i] - 1 : anchor_extents[i][1];
+                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2 - 1)
+                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 2;
+                    }
+                    else
+                    {
+                        max_anchor[i] = t.knot_maxs[i] < anchor_extents[i][1] ? t.knot_maxs[i] : anchor_extents[i][1];
+                        if (t.knot_maxs[i] == all_knots[i].size() - 1 && max_anchor[i] >= all_knots[i].size() - (p(i) + 1) / 2)
+                            max_anchor[i] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
+                    }
+                }
+
+#ifdef MFA_EXACT_TMESH_DECODE
+                bool found_starts = TensorCtrlRange(t, param, sub_starts, sub_ends);
+                bool found_ends   = found_starts;
+#else
+                bool found_starts, found_ends;
+                sub_starts  = tmesh.anchor_ctrl_pt_ijk(t, min_anchor, found_starts, false);
+                sub_ends    = tmesh.anchor_ctrl_pt_ijk(t, max_anchor, found_ends, false);
+#endif
+                lines.push_back(fmt::format("tensor {} (level {}): min_anchor [{}] max_anchor [{}] found {} {} sub_starts [{}] sub_ends [{}] nctrl [{}]",
+                            k, t.level, fmt::join(min_anchor, ","), fmt::join(max_anchor, ","), found_starts, found_ends,
+                            fmt::join(sub_starts, ","), fmt::join(sub_ends, ","), fmt::join(t.nctrl_pts, ",")));
+
+                if (!found_starts && !found_ends)
+                    continue;
+
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    if (!found_starts)
+                        sub_starts(i) = 0;
+                    if (!found_ends || sub_ends(i) >= t.nctrl_pts(i))
+                        sub_ends(i) = t.nctrl_pts(i) - 1;
+                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
+                }
+
+                VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
+                vector<KnotIdx> ctrl_anchor(dom_dim);
+                vector<vector<KnotIdx>> local_knot_idxs(dom_dim);
+
+                while (!vol_iterator1.done())
+                {
+                    vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
+                    tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
+                    size_t idx = vol_iterator1.ijk_idx(ijk);
+                    tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
+
+                    T B = 1.0;
+                    string lk;
+                    for (auto i = 0; i < dom_dim; i++)
+                    {
+                        vector<T> local_knots(p(i) + 2);
+                        lk += fmt::format(" dim{}:", i);
+                        for (auto n = 0; n < local_knot_idxs[i].size(); n++)
+                        {
+                            local_knots[n] = all_knots[i][local_knot_idxs[i][n]];
+                            lk += fmt::format(" {:.5f}", local_knots[n]);
+                        }
+                        B *= mfa_data.OneBasisFun(i, param(i), local_knots);
+                    }
+                    B *= t.weights(idx);
+                    B_sum += B;
+                    if (B != 0.0)
+                        lines.push_back(fmt::format("  tensor {} row {} ijk [{}] anchor [{},{}] B {:.6e} local knots{}",
+                                    k, idx, fmt::join(ijk, ","), kv(0, ctrl_anchor[0]), dom_dim > 1 ? kv(1, ctrl_anchor[1]) : string(""), B, lk));
+                    vol_iterator1.incr_iter();
+                }
+            }
+            lines.push_back(fmt::format("B_sum {:.6e}", B_sum));
+        }
+#endif  // MFA_DEBUG_STAGES
 
 #endif      // overlays version
 

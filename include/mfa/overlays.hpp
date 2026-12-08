@@ -1152,6 +1152,8 @@ namespace mfa
         // anchors are the centers of basis functions and locations of corresponding control points, in knot index space
         // in Bazilevs 2010, knot indices start at 1, but mine start at 0
         // returns index of deepest level tensor containing the parameters of the point to decode
+        // NB: anchors are relative to the tensor containing param only; neighboring tensors are approximated by expand_anchors()
+        // requires the knot->tensor hash maps to be current (rebuild with hash_all_tensors() after any knot insertion)
         TensorIdx anchors(const VectorX<T>&          param,             // parameter value in each dim. of desired point
                           vector<vector<KnotIdx>>&   anchors) const     // (output) anchor points in index space
         {
@@ -1324,6 +1326,17 @@ namespace mfa
         // expands anchors originating at a point in some tensor adjusted for all intersecting tensors
         // result is the extents (first and last) of the original anchors possibly expanded in all directions to cover neigboring tensors
         // returns whether any changes were made
+        //
+        // CAUTION: the extents are a heuristic, not exact. Each missing anchor widens the extents by one global knot index
+        // per side in every dimension. Global knot indices include knots inserted by unrelated tensors anywhere in the domain,
+        // so the same number of steps can cover a smaller range in parameter space as refinement proceeds. Do not use the
+        // extents to determine the control points with nonzero support at a point; use Decoder::TensorCtrlRange for that
+        // (MFA_EXACT_TMESH_DECODE).
+        // Requires the knot->tensor hash maps to be current (rebuild with hash_all_tensors() after any knot insertion).
+        // The only current use is the decoder test that skips tensors whose control points are retired under a deeper
+        // tensor. This choice is part of the overlay design; replacing the expansion with exact t-mesh line steps was tested
+        // and did not change results. (Encoder::ConsCtrlPtMat formerly used the extents to skip constraint control points,
+        // which silently dropped some with nonzero basis functions; it now uses the exact support of each basis function.)
         bool expand_anchors(
                 const vector<vector<KnotIdx>>&  orig_anchors,               // original original anchors in all dims
                 TensorIdx                       t_idx,                      // original tensor product
@@ -1351,6 +1364,8 @@ namespace mfa
                 // if the anchor doesn't exist in any tensor, this is the indicator to expand the anchors
                 if (!lookup_tensor(anchor, found_tidxs))
                 {
+                    changed = true;
+
                     // debug
 //                     fmt::print(stderr, "expand_anchors() 0: anchor [{}] not found, anchor_extents[0] [{}] anchor_extents [1] [{}]\n",
 //                             fmt::join(anchor, ","), fmt::join(anchor_extents[0], ","), fmt::join(anchor_extents[1], ","));

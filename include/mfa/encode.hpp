@@ -1841,32 +1841,42 @@ namespace mfa
 
 #elif defined MFA_OVERLAYS
 
+        // local knot vectors (in parameter space) of the basis functions of the constraint control points
+        // depend only on the anchors and the t-mesh, so computed once per tensor and reused for all curves
+        // helper function for ConsCtrlPtMat
+        void ConsLocalKnots(const vector<vector<KnotIdx>>&  anchors,        // anchors of constraint control points
+                            vector<vector<vector<T>>>&      cons_knots)     // (output) local knots [control point][dim][p + 2]
+        {
+            cons_knots.resize(anchors.size());
+            vector<vector<KnotIdx>> local_knot_idxs(dom_dim);               // local knot indices
+            for (auto i = 0; i < anchors.size(); i++)
+            {
+                mfa_data.tmesh.knot_intersections(anchors[i], local_knot_idxs);
+                cons_knots[i].resize(dom_dim);
+                for (auto k = 0; k < dom_dim; k++)
+                {
+                    cons_knots[i][k].resize(local_knot_idxs[k].size());
+                    for (auto n = 0; n < local_knot_idxs[k].size(); n++)
+                        cons_knots[i][k][n] = mfa_data.tmesh.all_knots[k][local_knot_idxs[k][n]];
+                }
+            }
+        }
+
         // constraint control points matrix of basis functions
         // Ncons needs to be sized correctly by caller
+        // a constraint control point (column) is skipped only if the support of its basis function does not overlap the
+        // parameter range of the input points in some dimension
         // helper function for EncodeTensorLocalUnified and EncodeTensorLocalSeparable
-        void ConsCtrlPtMat(TensorIdx                t_idx,              // tensor being decoded
-                           VectorXi&                ndom_pts,           // number of relevant input points in each dim
-                           VectorXi&                dom_starts,         // starting offsets of relevant input points in each dim
-                           vector<vector<KnotIdx>>& anchors,            // anchors of constraint control points
-                           MatrixX<T>&              Ncons,              // (output) matrix of constraint control points basis functions, allocated by caller
-                           std::vector<double>&     times)              // timing (for debugging) allocated and initialized by caller
+        void ConsCtrlPtMat(TensorIdx                        t_idx,          // tensor being decoded
+                           VectorXi&                        ndom_pts,       // number of relevant input points in each dim
+                           VectorXi&                        dom_starts,     // starting offsets of relevant input points in each dim
+                           const vector<vector<vector<T>>>& cons_knots,     // local knots of constraint control points, from ConsLocalKnots
+                           MatrixX<T>&                      Ncons,          // (output) matrix of constraint control points basis functions, allocated by caller
+                           std::vector<double>&             times)          // timing (for debugging) allocated and initialized by caller
         {
-            // typing shortcuts
-            auto& tmesh     = mfa_data.tmesh;
-            auto& all_knots = tmesh.all_knots;
-            auto& p         = mfa_data.p;
-            auto& t         = tmesh.tensor_prods[t_idx];                                    // current tensor product
+            auto& t = mfa_data.tmesh.tensor_prods[t_idx];                                   // current tensor product
 
             Ncons = MatrixX<T>::Constant(Ncons.rows(), Ncons.cols(), -1);                   // basis functions, -1 means unassigned so far
-
-            // local knot vector
-            vector<vector<KnotIdx>> local_knot_idxs(dom_dim);                               // local knot indices
-            vector<vector<T>> local_knots(dom_dim);                                         // local knot vector for current dim in parameter space
-            for (auto k = 0; k < dom_dim; k++)
-            {
-                local_knot_idxs[k].resize(mfa_data.p(k) + 2);
-                local_knots[k].resize(mfa_data.p(k) + 2);
-            }
 
             // iterator over input points
             VolIterator dom_iter(ndom_pts, dom_starts, input.ndom_pts());
@@ -1882,77 +1892,33 @@ namespace mfa
                 end_params[i]   = input.params->param_grid[i][end_ijk(i)];
             }
 
-            // range of anchors covering starting and ending input points
-            vector<vector<KnotIdx>> start_anchors, end_anchors;                             // anchors for starting input point and ending input point
-            TensorIdx start_found_idx   = tmesh.anchors(start_params, start_anchors);
-            TensorIdx end_found_idx     = tmesh.anchors(end_params, end_anchors);
-
-            // (global) extents of original anchors expanded for adjacent tensors
-            vector<vector<KnotIdx>> start_anchor_extents(dom_dim), end_anchor_extents(dom_dim);
-            tmesh.expand_anchors(start_anchors, start_found_idx, start_anchor_extents);
-            tmesh.expand_anchors(end_anchors, end_found_idx, end_anchor_extents);
-
-            // check anchor extents for global edges
-            for (auto i = 0; i < dom_dim; i++)
+            // whether the support of the basis function of a constraint control point misses the input points
+            auto skip_col = [&](const vector<vector<T>>& loc_knots) -> bool
             {
-                if (start_anchor_extents[i][0] < (p(i) + 1) / 2)
-                    start_anchor_extents[i][0] = (p(i) + 1) / 2;
-                if (end_anchor_extents[i][0] < (p(i) + 1) / 2)
-                    end_anchor_extents[i][0] = (p(i) + 1) / 2;
-
-                if (start_anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
-                    start_anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-                if (end_anchor_extents[i][1] >= all_knots[i].size() - (p(i) + 1) / 2)
-                    end_anchor_extents[i][1] = all_knots[i].size() - (p(i) + 1) / 2 - 1;
-            }
-
-            // debug
-//             fmt::print(stderr, "ConsCtrlPtMat(): start_found_idx {} end_found_idx {} start_params [{}] end_params [{}] start_anchors[0] [{}] end_anchors[0] [{}] start_anchor_extents[0] [{}] end_anchor_extents[0] [{}]\n",
-//                     start_found_idx, end_found_idx, start_params.transpose(), end_params.transpose(), fmt::join(start_anchors[0], ",") ,fmt::join(end_anchors[0], ","), fmt::join(start_anchor_extents[0], ","), fmt::join(end_anchor_extents[0], ","));
+                for (auto k = 0; k < dom_dim; k++)
+                {
+                    if (loc_knots[k].back() < start_params(k) || loc_knots[k].front() > end_params(k))
+                        return true;
+                }
+                return false;
+            };
 
 // #if 0   // debug: disable TBB to investigate timing in serial, re-enable TBB when done
 
 #ifdef MFA_TBB  // TBB
 
-            enumerable_thread_specific<vector<vector<KnotIdx>>> thread_local_knot_idxs(dom_dim);    // local knot idices
-            enumerable_thread_specific<vector<vector<T>>>       thread_local_knots(dom_dim);        // local knot idices
             enumerable_thread_specific<VectorXi>                thread_dom_ijk(dom_dim);            // multidim index of domain point
             static affinity_partitioner                         ap;
             parallel_for (blocked_range2d<size_t>(0, Ncons.rows(), 0, Ncons.cols()), [&] (blocked_range2d<size_t>& r)
             {
                 for (auto i = r.cols().begin(); i < r.cols().end(); i++)
                 {
-                    if (i == r.cols().begin())
-                    {
-                        for (auto k = 0; k < dom_dim; k++)
-                        {
-                            thread_local_knot_idxs.local()[k].resize(mfa_data.p(k) + 2);
-                            thread_local_knots.local()[k].resize(mfa_data.p(k) + 2);
-                        }
-                    }
-
-                    // skip control point if its anchor is too far away from any input points
-                    bool skip = false;
-                    for (auto j = 0; j < dom_dim; j++)
-                    {
-                        if (anchors[i][j]  < start_anchor_extents[j].front()  ||
-                            anchors[i][j]  > end_anchor_extents[j].back())
-                        {
-                            skip = true;
-                            break;
-                        }
-                    }
-                    if (skip)
-                        continue;
-
                     // local knot vector
-                    mfa_data.tmesh.knot_intersections(anchors[i], thread_local_knot_idxs.local());
+                    const vector<vector<T>>& loc_knots = cons_knots[i];
 
-                    for (auto k = 0; k < dom_dim; k++)
-                    {
-                        for (auto n = 0; n < thread_local_knot_idxs.local()[k].size(); n++)
-                            thread_local_knots.local()[k][n] = mfa_data.tmesh.all_knots[k][thread_local_knot_idxs.local()[k][n]];
-                    }
+                    // skip control point if the support of its basis function does not overlap the input points
+                    if (skip_col(loc_knots))
+                        continue;
 
                     for (auto j = r.rows().begin(); j < r.rows().end(); j++)
                     {
@@ -1976,7 +1942,7 @@ namespace mfa
                         for (auto k = 0; k < dom_dim; k++)
                         {
                             T u = input.params->param_grid[k][thread_dom_ijk.local()(k)];       // parameter of current input point
-                            T B = mfa_data.OneBasisFun(k, u, thread_local_knots.local()[k]);    // basis function
+                            T B = mfa_data.OneBasisFun(k, u, loc_knots[k]);                     // basis function
                             if (Ncons(j, i) == -1.0)                                            // unassigned so far
                                 Ncons(j, i) = B;
                             else
@@ -1990,28 +1956,12 @@ namespace mfa
 
             for (auto i = 0; i < Ncons.cols(); i++)                                             // for all constraint control points
             {
-                // skip control point if its anchor is too far away from any input points
-                bool skip = false;
-                for (auto j = 0; j < dom_dim; j++)
-                {
-                    if (anchors[i][j]  < start_anchor_extents[j].front()  ||
-                        anchors[i][j]  > end_anchor_extents[j].back())
-                    {
-                        skip = true;
-                        break;
-                    }
-                }
-                if (skip)
-                    continue;
-
                 // local knot vector
-                double t0 = MPI_Wtime();                    // debug
-                mfa_data.tmesh.knot_intersections(anchors[i], local_knot_idxs);
+                const vector<vector<T>>& loc_knots = cons_knots[i];
 
-                for (auto k = 0; k < dom_dim; k++)
-                    for (auto n = 0; n < local_knot_idxs[k].size(); n++)
-                        local_knots[k][n] = mfa_data.tmesh.all_knots[k][local_knot_idxs[k][n]];
-                times[0] += (MPI_Wtime() - t0);             // debug
+                // skip control point if the support of its basis function does not overlap the input points
+                if (skip_col(loc_knots))
+                    continue;
 
                 // iterator over input points
                 double t1 = MPI_Wtime();                    // debug
@@ -2036,15 +1986,11 @@ namespace mfa
                         continue;
                     }
 
-                    // debug
-//                     fmt::print(stderr, "ConsCtrlPtMat: dom_starts [{}] anchors[{}] [{}] local_knot_idxs[0] [{}] local_knot_idxs[1] [{}]\n",
-//                             dom_starts.transpose(), i, fmt::join(anchors[i], ","), fmt::join(local_knot_idxs[0], ","), fmt::join(local_knot_idxs[1], ","));
-
                     // compute basis function
                     for (auto k = 0; k < dom_dim; k++)                                          // for all dims
                     {
                         T u = input.params->param_grid[k][dom_iter.idx_dim(k)];                 // parameter of current input point
-                        T B = mfa_data.OneBasisFun(k, u, local_knots[k]);                       // basis function
+                        T B = mfa_data.OneBasisFun(k, u, loc_knots[k]);                         // basis function
                         if (Ncons(dom_iter.cur_iter(), i) == -1.0)                              // unassigned so far
                             Ncons(dom_iter.cur_iter(), i) = B;
                         else
@@ -2168,7 +2114,9 @@ namespace mfa
                 ConsCtrlPtMat(t_idx, ndom_pts, dom_starts, anchors, t_idx_anchors, Ncons);
 #elif defined(MFA_OVERLAYS)
                 std::vector<double> cons_detail_times(5, 0);                                        // timing (debug), required by ConsCtrlPtMat
-                ConsCtrlPtMat(t_idx, ndom_pts, dom_starts, anchors, Ncons, cons_detail_times);
+                vector<vector<vector<T>>> cons_knots;                                               // local knots of constraint control points
+                ConsLocalKnots(anchors, cons_knots);
+                ConsCtrlPtMat(t_idx, ndom_pts, dom_starts, cons_knots, Ncons, cons_detail_times);
 #endif
             }
 
@@ -2649,6 +2597,7 @@ namespace mfa
                 vector<TensorIdx>       t_idx_anchors;                                                  // tensors containing corresponding anchors
                 vector<vector<KnotIdx>> anchors;                                                        // corresponding anchors
                 VectorXi                ncurve_pts = ndom_pts;
+                vector<vector<vector<T>>> cons_knots;                                                   // local knots of constraint control points
 
                 if (dim > 0)
                     cons_type = ConsType::MFA_NO_CONSTRAINT;
@@ -2663,6 +2612,9 @@ namespace mfa
                 {
                     // fill Pcons
                     LocalSolveOverlaysConstraints(t_idx, Pcons, anchors, t_idx_anchors);
+
+                    // local knots of constraint control points, same for all curves of this tensor
+                    ConsLocalKnots(anchors, cons_knots);
 
                     // number of input points in one curve
                     for (auto j = 0; j < dom_dim; j++)
@@ -2696,7 +2648,7 @@ namespace mfa
                         double t1 = MPI_Wtime();
                         Ncons = MatrixX<T>::Constant(ncurve_pts[0], Pcons.rows(), -1);                    // basis functions, -1 means unassigned so far
 
-                        ConsCtrlPtMat(t_idx, ncurve_pts, start_ijk, anchors, Ncons, cons_detail_times);
+                        ConsCtrlPtMat(t_idx, ncurve_pts, start_ijk, cons_knots, Ncons, cons_detail_times);
                         cons_time += (MPI_Wtime() - t1);
                     }
 
@@ -2990,7 +2942,124 @@ namespace mfa
 #endif
                 }
 #endif
+#ifdef MFA_DEBUG_STAGES
+                // errors of current model, before Refine inserts knots (decoding after insertion is very slow)
+                vector<T> errs_pre_add, errs_post_add, errs_post_resolve;
+                DebugAllErrors(extents, errs_pre_add);
+                vector<MatrixX<T>> ctrl_snap;
+                vector<vector<vector<KnotIdx>>> knot_idx_snap;
+                for (auto& t : tensor_prods)
+                {
+                    ctrl_snap.push_back(t.ctrl_pts);
+                    knot_idx_snap.push_back(t.knot_idxs);
+                }
+                vector<vector<T>> all_knots_snap = tmesh.all_knots;
+                auto report_snap = [&](const char* stage)
+                {
+                    for (auto k = 0; k < ctrl_snap.size(); k++)
+                    {
+                        auto& t = tensor_prods[k];
+                        bool same_shape = t.ctrl_pts.rows() == ctrl_snap[k].rows();
+                        T dmax = same_shape ? (t.ctrl_pts - ctrl_snap[k]).cwiseAbs().maxCoeff() : -1;
+                        // knot values of the tensor before and after
+                        bool knots_same = true;
+                        for (auto j = 0; j < dom_dim; j++)
+                        {
+                            if (t.knot_idxs[j].size() != knot_idx_snap[k][j].size())
+                            {
+                                knots_same = false;
+                                break;
+                            }
+                            for (auto i = 0; i < t.knot_idxs[j].size(); i++)
+                                if (tmesh.all_knots[j][t.knot_idxs[j][i]] != all_knots_snap[j][knot_idx_snap[k][j][i]])
+                                    knots_same = false;
+                        }
+                        fmt::print(stderr, "[DEBUG_ADAPTIVE]   after {}: tensor {} ctrl pts rows {} -> {} max |dP| {:.3e}; knot values {} (nknots [{}] -> [{}])\n",
+                                stage, k, ctrl_snap[k].rows(), t.ctrl_pts.rows(), dmax, knots_same ? "same" : "CHANGED",
+                                fmt::join(vector<size_t>{knot_idx_snap[k][0].size(), dom_dim > 1 ? knot_idx_snap[k][1].size() : 0}, ","),
+                                fmt::join(vector<size_t>{t.knot_idxs[0].size(), dom_dim > 1 ? t.knot_idxs[1].size() : 0}, ","));
+                    }
+                };
+#endif
+#ifdef MFA_DEBUG_STAGES
+                // contributions at a probe point (env MFA_PROBE="i,j"), before refinement
+                typedef typename Decoder<T>::CtrlPtContrib Contrib;
+                vector<Contrib> probe_before;
+                T probe_bsum_before = 0.0;
+                VectorX<T> probe_param(dom_dim);
+                bool probe = getenv("MFA_PROBE") != NULL && dom_dim == 2;
+                if (probe)
+                {
+                    int pi, pj;
+                    sscanf(getenv("MFA_PROBE"), "%d,%d", &pi, &pj);
+                    probe_param(0) = input.params->param_grid[0][pi];
+                    probe_param(1) = input.params->param_grid[1][pj];
+                    Decoder<T> dec(mfa_data, 0);
+                    dec.VolPt_tmesh_contribs(probe_param, probe_before, probe_bsum_before);
+                    vector<string> trace;
+                    dec.DebugTraceVolPt(probe_param, trace);
+                    for (auto& s : trace)
+                        fmt::print(stderr, "[PROBE_TRACE] iter {} before: {}\n", iter, s);
+                }
+                auto report_probe = [&](const char* stage)
+                {
+                    if (!probe)
+                        return;
+                    Decoder<T> dec(mfa_data, 0);
+                    vector<Contrib> after;
+                    T bsum;
+                    dec.VolPt_tmesh_contribs(probe_param, after, bsum);
+                    vector<string> trace;
+                    dec.DebugTraceVolPt(probe_param, trace);
+                    for (auto& s : trace)
+                        fmt::print(stderr, "[PROBE_TRACE] iter {} after: {}\n", iter, s);
+                    auto val = [&](const vector<Contrib>& c, T bs)
+                    {
+                        T v = 0.0;
+                        for (auto& e : c)
+                            v += e.B * tensor_prods[e.t_idx].ctrl_pts(e.row, tensor_prods[e.t_idx].ctrl_pts.cols() - 1);
+                        return v / bs;
+                    };
+                    for (auto k = 0; k < tensor_prods.size(); k++)
+                        fmt::print(stderr, "[DEBUG_ADAPTIVE]   probe tensor {} level {} parent {} knot_mins [{}] knot_maxs [{}] params [{:.4f},{:.4f}]-[{:.4f},{:.4f}]\n",
+                                k, tensor_prods[k].level, tensor_prods[k].parent,
+                                fmt::join(tensor_prods[k].knot_mins, ","), fmt::join(tensor_prods[k].knot_maxs, ","),
+                                tmesh.all_knots[0][tensor_prods[k].knot_mins[0]], tmesh.all_knots[1][tensor_prods[k].knot_mins[1]],
+                                tmesh.all_knots[0][tensor_prods[k].knot_maxs[0]], tmesh.all_knots[1][tensor_prods[k].knot_maxs[1]]);
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]   probe param [{:.4f},{:.4f}] deepest tensor {}\n",
+                            probe_param(0), probe_param(1), tmesh.find_tensor(probe_param));
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]   probe after {}: ncontribs {} -> {} B_sum {:.6e} -> {:.6e} value {:.6e} -> {:.6e}\n",
+                            stage, probe_before.size(), after.size(), probe_bsum_before, bsum,
+                            val(probe_before, probe_bsum_before), val(after, bsum));
+                    // contributions only in before / only in after / changed B
+                    for (auto& b : probe_before)
+                    {
+                        bool found = false;
+                        for (auto& a : after)
+                            if (a.t_idx == b.t_idx && a.row == b.row)
+                            {
+                                found = true;
+                                if (fabs(a.B - b.B) > 1e-12)
+                                    fmt::print(stderr, "[DEBUG_ADAPTIVE]     changed: tensor {} row {} B {:.6e} -> {:.6e}\n", b.t_idx, b.row, b.B, a.B);
+                            }
+                        if (!found)
+                            fmt::print(stderr, "[DEBUG_ADAPTIVE]     dropped: tensor {} row {} B {:.6e}\n", b.t_idx, b.row, b.B);
+                    }
+                    for (auto& a : after)
+                    {
+                        bool found = false;
+                        for (auto& b : probe_before)
+                            if (a.t_idx == b.t_idx && a.row == b.row)
+                                found = true;
+                        if (!found)
+                            fmt::print(stderr, "[DEBUG_ADAPTIVE]     added: tensor {} row {} B {:.6e}\n", a.t_idx, a.row, a.B);
+                    }
+                };
+#endif
                 Refine(parent_level, iter + 1, err_limit, extents, pad, edge_pad, new_tensors);
+#ifdef MFA_DEBUG_STAGES
+                report_snap("Refine");
+#endif
 
                 // debug
 //                 fmt::print(stderr, "\nTmesh after refinement\n\n");
@@ -3041,9 +3110,26 @@ namespace mfa
                     bool add_success = AddNewTensors(new_tensors);
                     add_tensors_time = MPI_Wtime() - add_tensors_time;
 //                     fmt::print(stderr, "Solving and adding new tensors time:   {:.3e} s.\n", add_tensors_time);
+#ifdef MFA_DEBUG_STAGES
+                    report_snap("AddNewTensors");
+                    report_probe("AddNewTensors");
+                    DebugAllErrors(extents, errs_post_add);
+                    DebugStageDiff("AddNewTensors", errs_pre_add, errs_post_add, err_limit);
+                    if (getenv("MFA_PROBE"))
+                    {
+                        int pi, pj;
+                        sscanf(getenv("MFA_PROBE"), "%d,%d", &pi, &pj);
+                        size_t pidx = pi + (size_t)pj * input.ndom_pts(0);
+                        fmt::print(stderr, "[DEBUG_ADAPTIVE]   probe norm err {:.4e} -> {:.4e}\n", errs_pre_add[pidx], errs_post_add[pidx]);
+                    }
+#endif
 #ifdef MFA_RESOLVE_PARENT_BAND
                     if (add_success && tensor_prods.size() > first_new)
                         ResolveParentBands(first_new, extents, err_limit);
+#ifdef MFA_DEBUG_STAGES
+                    DebugAllErrors(extents, errs_post_resolve);
+                    DebugStageDiff("ResolveParentBands", errs_post_add, errs_post_resolve, err_limit);
+#endif
 #endif
                     if (add_success)
                         parent_level++;
@@ -4210,6 +4296,100 @@ namespace mfa
 #ifdef MFA_DEBUG_ADAPTIVE
         // debug: decode all input points and report true global max error, the worst point,
         // and how the over-limit points are distributed among the (deepest) tensors containing them
+        // decodes all input points and returns their normalized errors (debug only)
+        void DebugAllErrors(
+                const VectorX<T>&   extents,                            // extents for normalizing error
+                vector<T>&          errs)                               // (output) normalized error at each input point
+        {
+            int             pdim    = mfa_data.max_dim - mfa_data.min_dim + 1;
+            VectorX<T>      ext     = extents.size() ? extents : VectorX<T>::Ones(input.pt_dim);
+            Decoder<T>      decoder(mfa_data, 0);
+            VolIterator     dom_iter(input.ndom_pts());
+            size_t          npts    = dom_iter.tot_iters();
+            errs.resize(npts);
+            auto err_at = [&](size_t i, VectorXi& ijk, VectorX<T>& param, VectorX<T>& cpt)
+            {
+                dom_iter.idx_ijk(i, ijk);
+                for (auto j = 0; j < dom_dim; j++)
+                    param(j) = input.params->param_grid[j][ijk(j)];
+                decoder.VolPt_tmesh(param, cpt);
+                T e = 0.0;
+                for (auto j = 0; j < pdim; j++)
+                    e = std::max(e, fabs(cpt(j) - input.domain(i, mfa_data.min_dim + j)) / ext(mfa_data.min_dim + j));
+                errs[i] = e;
+            };
+#ifdef MFA_TBB
+            parallel_for (blocked_range<size_t>(0, npts), [&] (blocked_range<size_t>& r)
+            {
+                VectorXi ijk(dom_dim);
+                VectorX<T> param(dom_dim), cpt(pdim);
+                for (auto i = r.begin(); i < r.end(); i++)
+                    err_at(i, ijk, param, cpt);
+            });
+#else
+            VectorXi ijk(dom_dim);
+            VectorX<T> param(dom_dim), cpt(pdim);
+            for (size_t i = 0; i < npts; i++)
+                err_at(i, ijk, param, cpt);
+#endif
+        }
+
+        // debug: compares errors at two stages and reports points that went from good to bad and bad to good,
+        // grouped by the deepest tensor containing them (with bounding box in input point indices)
+        void DebugStageDiff(
+                const char*         name,                               // name of the stage between before and after
+                const vector<T>&    before,                             // errors before the stage
+                const vector<T>&    after,                              // errors after the stage
+                T                   err_limit)
+        {
+            auto&       tmesh   = mfa_data.tmesh;
+            VolIterator dom_iter(input.ndom_pts());
+            size_t      npts    = before.size();
+            size_t      ntens   = tmesh.tensor_prods.size();
+            vector<size_t>          nworse(ntens, 0), nbetter(ntens, 0);
+            vector<T>               max_after(ntens, 0.0), max_before(ntens, 0.0);
+            vector<vector<int>>     bmin(ntens, vector<int>(dom_dim, INT_MAX)), bmax(ntens, vector<int>(dom_dim, -1));
+            size_t                  tot_worse = 0, tot_better = 0;
+            T                       gmax_before = 0.0, gmax_after = 0.0;
+            VectorXi    ijk(dom_dim);
+            VectorX<T>  param(dom_dim);
+            for (size_t i = 0; i < npts; i++)
+            {
+                gmax_before = std::max(gmax_before, before[i]);
+                gmax_after  = std::max(gmax_after, after[i]);
+                bool worse  = before[i] <= err_limit && after[i] > err_limit;
+                bool better = before[i] > err_limit && after[i] <= err_limit;
+                if (!worse && !better)
+                    continue;
+                dom_iter.idx_ijk(i, ijk);
+                for (auto j = 0; j < dom_dim; j++)
+                    param(j) = input.params->param_grid[j][ijk(j)];
+                TensorIdx t = tmesh.find_tensor(param);
+                if (better)
+                {
+                    nbetter[t]++;
+                    tot_better++;
+                    continue;
+                }
+                nworse[t]++;
+                tot_worse++;
+                max_after[t]    = std::max(max_after[t], after[i]);
+                max_before[t]   = std::max(max_before[t], before[i]);
+                for (auto j = 0; j < dom_dim; j++)
+                {
+                    bmin[t][j] = std::min(bmin[t][j], (int)ijk(j));
+                    bmax[t][j] = std::max(bmax[t][j], (int)ijk(j));
+                }
+            }
+            fmt::print(stderr, "[DEBUG_ADAPTIVE] stage '{}': global max {:.4e} -> {:.4e}; good->bad {} bad->good {}\n",
+                    name, gmax_before, gmax_after, tot_worse, tot_better);
+            for (auto t = 0; t < ntens; t++)
+                if (nworse[t])
+                    fmt::print(stderr, "[DEBUG_ADAPTIVE]   tensor {} level {} nchildren {}: good->bad {} (bad->good {}) max err after {:.4e} "
+                            "bbox ijk [{}]-[{}]\n", t, tmesh.tensor_prods[t].level, tmesh.tensor_prods[t].children.size(),
+                            nworse[t], nbetter[t], max_after[t], fmt::join(bmin[t], ","), fmt::join(bmax[t], ","));
+        }
+
         void DebugGlobalError(
                 const VectorX<T>&   extents,                            // extents for normalizing error
                 T                   err_limit = 1e-2)                   // error limit for counting bad points
@@ -4369,6 +4549,30 @@ namespace mfa
                             fmt::join(tt.knot_mins, ","), fmt::join(tt.knot_maxs, ","),
                             fmt::join(pmin, ","), fmt::join(pmax, ","), bad_per_tensor[t], max_per_tensor[t]);
                 }
+
+            // bounding box of bad points in each tensor
+            {
+                size_t ntens = tmesh.tensor_prods.size();
+                vector<vector<int>> bmin(ntens, vector<int>(dom_dim, INT_MAX)), bmax(ntens, vector<int>(dom_dim, -1));
+                for (size_t i = 0; i < npts; i++)
+                {
+                    if (errs[i] <= err_limit)
+                        continue;
+                    dom_iter.idx_ijk(i, ijk2);
+                    for (auto j = 0; j < dom_dim; j++)
+                        param2(j) = input.params->param_grid[j][ijk2(j)];
+                    TensorIdx t = tmesh.find_tensor(param2);
+                    for (auto j = 0; j < dom_dim; j++)
+                    {
+                        bmin[t][j] = std::min(bmin[t][j], (int)ijk2(j));
+                        bmax[t][j] = std::max(bmax[t][j], (int)ijk2(j));
+                    }
+                }
+                for (auto t = 0; t < ntens; t++)
+                    if (bad_per_tensor[t])
+                        fmt::print(stderr, "[DEBUG_ADAPTIVE]     tensor {} bad pts bbox ijk [{}]-[{}]\n",
+                                t, fmt::join(bmin[t], ","), fmt::join(bmax[t], ","));
+            }
         }
 #endif
 
@@ -5586,6 +5790,11 @@ namespace mfa
                         break;
                 }   // while !all_done
             }   // for all knots to be inserted
+
+            // knot insertion shifted global knot indices; rebuild the knot->tensor hash maps so that lookups
+            // (used by anchors(), expand_anchors(), next_inter_dim()) are valid when decoding before new tensors are appended
+            tmesh.hash_all_tensors();
+            tmesh.hash_all_tensors_dim();
 
             // timing
 //             fmt::print(stderr, "error spans time:       {:.3e} s.\n", error_spans_time);

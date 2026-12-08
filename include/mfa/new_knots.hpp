@@ -137,6 +137,12 @@ namespace mfa
                     mfa_data.tmesh.insert_knot_at_pos(k, idx, temp_levels[k][idx], temp_knots[k][idx], input.params->param_grid);
                 }
             }   // for all domain dimensions
+
+#ifdef MFA_OVERLAYS
+            // knot insertion shifted global knot indices; rebuild the knot->tensor hash maps
+            mfa_data.tmesh.hash_all_tensors();
+            mfa_data.tmesh.hash_all_tensors_dim();
+#endif
         }
 
         // inserts a set of knots (in all dimensions) into all_knots of the tmesh
@@ -221,6 +227,12 @@ namespace mfa
                     mfa_data.tmesh.insert_knot(k, idx, temp_levels[k][idx], temp_knots[k][idx], input.params->param_grid);
                 }
             }   // for all domain dimensions
+
+#ifdef MFA_OVERLAYS
+            // knot insertion shifted global knot indices; rebuild the knot->tensor hash maps
+            mfa_data.tmesh.hash_all_tensors();
+            mfa_data.tmesh.hash_all_tensors_dim();
+#endif
 
             // find parent tensor (assumes only one knot being inserted)
             vector<KnotIdx> inserted_knot_idx(dom_dim);
