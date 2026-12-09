@@ -9,6 +9,9 @@
 #ifndef _DECODE_HPP
 #define _DECODE_HPP
 
+#include    <atomic>
+#include    <memory>
+#include    <mutex>
 #include    <set>
 #include    <mfa/mfa.hpp>
 #include    <mpi.h>     // for MPI_Wtime() only
@@ -271,6 +274,50 @@ namespace mfa
 
         DecodeTimes         decode_times;               // debug
 
+#ifdef MFA_OVERLAYS
+        // cache of the per-control-point data used by VolPt_tmesh and VolPt_tmesh_contribs that depends only on the
+        // structure of the t-mesh (knots, levels, tensor extents), not on the parameter being decoded:
+        // whether the tensor owns the anchor of the control point, and the local knot vector values in each dim.
+        // built lazily (once, thread-safe) on the first decode; validated against tensor and knot counts and tensor
+        // extents on every decode, falling back to the uncached computation if the t-mesh changed.
+        // assumes knot levels are not changed while the decoder is in use without also changing the above.
+        //
+        // each entry is filled on first use (lock-free): a thread claims the entry (state 0 -> 1), computes it, and
+        // publishes it (state 2 = owned, 3 = not owned). A thread that finds an entry being filled by another thread
+        // computes the values itself without caching them. The cached values are bitwise identical to the uncached ones.
+        //
+        // the snapshot used for validation is limited to sizes and tensor extents (cheap enough to check on every
+        // decode). A change in knot levels or knot values without a change in the number of knots or tensor extents
+        // is not detected; no decoder is kept alive across such changes (knot insertion always adds knots).
+        struct TmeshDecodeCache
+        {
+            std::once_flag                              init;
+            bool                                        usable = false;
+            vector<size_t>                              nknots;     // all_knots[dim].size() at init
+            vector<vector<KnotIdx>>                     knot_mins;  // knot_mins of each tensor at init
+            vector<vector<KnotIdx>>                     knot_maxs;  // knot_maxs of each tensor at init
+            vector<VectorXi>                            nctrl_pts;  // nctrl_pts of each tensor at init
+            vector<size_t>                              t_ofst;     // offset of first control point of each tensor
+            vector<int>                                 koff;       // offset of local knots of dim i in one entry
+            int                                         kstride = 0;// number of local knot values per control point
+            std::unique_ptr<std::atomic<unsigned char>[]> state;    // 0: empty, 1: being filled, 2: owned, 3: not owned
+            std::unique_ptr<T[]>                        knots;      // local knot values [ctrl pt * kstride + koff[dim] + n]
+        };
+
+        // scratch space for one decoded point
+        struct TmeshDecodeScratch
+        {
+            vector<KnotIdx>             anchor;                     // anchor of control point
+            vector<vector<KnotIdx>>     local_knot_idxs;            // local knot vectors in index space
+            vector<T>                   knots;                      // local knot values of all dims (uncached)
+            vector<T>                   N;                          // basis function scratch space
+            VectorXi                    sub_starts;
+            VectorXi                    sub_ends;
+            VectorXi                    ijk;
+        };
+        std::shared_ptr<TmeshDecodeCache>   tmesh_cache;
+#endif
+
     public:
 
         Decoder(
@@ -293,6 +340,10 @@ namespace mfa
                 fmt::print(stderr, "ERROR: Decoder attempting to decode before encoding.\n");
                 exit(0);
             }
+
+#ifdef MFA_OVERLAYS
+            tmesh_cache = std::make_shared<TmeshDecodeCache>();
+#endif
 
             // initialize decoding data structures
             // TODO: hard-coded for first tensor product only
@@ -1279,71 +1330,13 @@ namespace mfa
                 t1 = MPI_Wtime();
             }
 
-            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)                    // for all tensor products
+            // sum the contributions of all owned control points with support at param
+            TmeshCtrlPts(param, [&](TensorIdx k, size_t idx, T B)
             {
                 const TensorProduct<T>& t = tmesh.tensor_prods[k];
-
-                VectorXi        sub_starts(dom_dim);
-                VectorXi        sub_ends(dom_dim);
-                VectorXi        sub_sizes(dom_dim);
-                VectorXi        ijk(dom_dim);                                       // multidim index
-
-                // debug
-                if (timing)
-                    t2 = MPI_Wtime();
-
-                // range of control points of the tensor whose basis functions can be nonzero at param
-                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
-                    continue;
-                for (auto i = 0; i < dom_dim; i++)
-                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-
-                VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);      // iterator over control points in the current tensor
-                vector<KnotIdx> ctrl_anchor(dom_dim);                               // anchor of control point in (global, ie, over all tensors) index space
-                vector<vector<KnotIdx>> local_knot_idxs(dom_dim);                   // local knot vectors in index space
-
-                while (!vol_iterator1.done())                                       // for all control points in the tensor
-                {
-                    // get anchor of the current control point
-                    vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
-                    tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
-                    size_t idx = vol_iterator1.ijk_idx(ijk);
-
-                    // skip control point if its anchor is owned by a deeper tensor (one blending function per anchor)
-                    if (!OwnsAnchor(k, ctrl_anchor))
-                    {
-                        vol_iterator1.incr_iter();
-                        continue;
-                    }
-
-                    // intersect tmesh lines to get local knot indices in all directions
-                    tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
-
-                    // compute product of basis functions in each dimension
-                    T B = 1.0;                                                      // product of basis function values in each dimension
-                    for (auto i = 0; i < dom_dim; i++)
-                    {
-                        vector<T> local_knots(p(i) + 2);                            // local knot vector for current dim in parameter space
-                        for (auto n = 0; n < local_knot_idxs[i].size(); n++)
-                            local_knots[n] = tmesh.all_knots[i][local_knot_idxs[i][n]];
-
-                        B *= mfa_data.OneBasisFun(i, param(i), local_knots);
-                    }
-
-                    // compute the point
-                    out_pt += B * t.ctrl_pts.row(idx) * t.weights(idx);
-                    B_sum  += B * t.weights(idx);
-
-                    vol_iterator1.incr_iter();                                      // must increment volume iterator at the bottom of the loop
-
-
-                }       // control points in the tensor
-
-                // debug
-                if (timing)
-                    decode_times.ctrl_pts += (MPI_Wtime() - t2);
-
-            }       // tensors
+                out_pt += B * t.ctrl_pts.row(idx) * t.weights(idx);
+                B_sum  += B * t.weights(idx);
+            });
 
             // divide by sum of weighted basis functions to make a partition of unity
             if (B_sum > 0.0)
@@ -1373,10 +1366,196 @@ namespace mfa
                 TensorIdx               t_idx,
                 const vector<KnotIdx>&  anchor) const
         {
-            vector<TensorIdx> owners;
-            if (!mfa_data.tmesh.lookup_tensor(anchor, owners) || owners.empty())
+            TensorIdx owner;
+            if (!mfa_data.tmesh.lookup_deepest_tensor(anchor, owner))
                 return true;                                                        // not hashed (should not happen): keep
-            return owners.back() == t_idx;
+            return owner == t_idx;
+        }
+
+        // returns the decode cache if it matches the current t-mesh, otherwise nullptr (caller computes uncached)
+        // initializes the cache on first call
+        TmeshDecodeCache* ValidTmeshCache() const
+        {
+            auto& tmesh = mfa_data.tmesh;
+            auto& tc    = *tmesh_cache;
+
+            std::call_once(tc.init, [&]()
+            {
+                size_t ntensors = tmesh.tensor_prods.size();
+                tc.nknots.resize(dom_dim);
+                for (auto i = 0; i < dom_dim; i++)
+                    tc.nknots[i] = tmesh.all_knots[i].size();
+                tc.koff.resize(dom_dim);
+                tc.kstride = 0;
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    tc.koff[i]  =  tc.kstride;
+                    tc.kstride  += mfa_data.p(i) + 2;
+                }
+                tc.knot_mins.resize(ntensors);
+                tc.knot_maxs.resize(ntensors);
+                tc.nctrl_pts.resize(ntensors);
+                tc.t_ofst.resize(ntensors + 1);
+                tc.t_ofst[0] = 0;
+                for (auto k = 0; k < ntensors; k++)
+                {
+                    auto& t         = tmesh.tensor_prods[k];
+                    tc.knot_mins[k] = t.knot_mins;
+                    tc.knot_maxs[k] = t.knot_maxs;
+                    tc.nctrl_pts[k] = t.nctrl_pts;
+                    tc.t_ofst[k + 1] = tc.t_ofst[k] + t.nctrl_pts.prod();
+                }
+                size_t nctrl = tc.t_ofst[ntensors];
+                tc.state.reset(new std::atomic<unsigned char>[nctrl]);
+                for (size_t j = 0; j < nctrl; j++)
+                    tc.state[j].store(0, std::memory_order_relaxed);
+                tc.knots.reset(new T[nctrl * tc.kstride]);
+                tc.usable = true;
+            });
+
+            // validate the snapshot against the current t-mesh
+            if (!tc.usable || tc.knot_mins.size() != tmesh.tensor_prods.size())
+                return nullptr;
+            for (auto i = 0; i < dom_dim; i++)
+                if (tc.nknots[i] != tmesh.all_knots[i].size())
+                    return nullptr;
+            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
+            {
+                auto& t = tmesh.tensor_prods[k];
+                if (t.knot_mins != tc.knot_mins[k] || t.knot_maxs != tc.knot_maxs[k] || t.nctrl_pts != tc.nctrl_pts[k])
+                    return nullptr;
+            }
+            return &tc;
+        }
+
+        // calls f(tensor idx, ctrl pt idx, B) for every control point that is owned by its tensor and whose tensor
+        // range (TensorCtrlRange) contains param, where B is the (unweighted) product of the basis functions at param
+        // (B can be 0). Tensors and control points are visited in a fixed order (tensors in increasing index, control
+        // points with dim 0 varying fastest), so sums accumulated by f are reproducible.
+        // shared by VolPt_tmesh and VolPt_tmesh_contribs so that both use exactly the same control points and basis
+        //
+        // the ownership flag and local knot values of each control point depend only on the t-mesh structure; they
+        // are cached (ValidTmeshCache) and computed on first use. The uncached path computes the same values.
+        template <typename F>
+        void TmeshCtrlPts(
+                const VectorX<T>&       param,                                      // parameters of point to decode
+                F&&                     f) const                                    // callback f(TensorIdx, size_t, T)
+        {
+            auto& tmesh     = mfa_data.tmesh;
+            auto& all_knots = tmesh.all_knots;
+            auto& p         = mfa_data.p;
+
+            // per-thread scratch space, reused across calls (no allocation once sized)
+            thread_local TmeshDecodeScratch s;
+            s.anchor.resize(dom_dim);
+            s.sub_starts.resize(dom_dim);
+            s.sub_ends.resize(dom_dim);
+            s.ijk.resize(dom_dim);
+            int kstride = 0;
+            int pmax    = 0;
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                kstride += p(i) + 2;
+                pmax    =  std::max(pmax, (int)p(i));
+            }
+            s.knots.resize(kstride);
+            s.N.resize(pmax + 1);
+
+            TmeshDecodeCache* tc = ValidTmeshCache();
+
+            // computes ownership and local knot values of control point (k, ijk) into knots; returns ownership
+            auto compute = [&](TensorIdx k, const TensorProduct<T>& t, T* knots) -> bool
+            {
+                tmesh.ctrl_pt_anchor(t, s.ijk, s.anchor);
+                if (!OwnsAnchor(k, s.anchor))
+                    return false;
+                tmesh.knot_intersections(s.anchor, s.local_knot_idxs);
+                for (auto i = 0, ofst = 0; i < dom_dim; ofst += p(i) + 2, i++)
+                    for (auto n = 0; n < p(i) + 2; n++)
+                        knots[ofst + n] = all_knots[i][s.local_knot_idxs[i][n]];
+                return true;
+            };
+
+            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)                    // for all tensor products
+            {
+                const TensorProduct<T>& t = tmesh.tensor_prods[k];
+
+                // range of control points of the tensor whose basis functions can be nonzero at param
+                if (!TensorCtrlRange(t, param, s.sub_starts, s.sub_ends))
+                    continue;
+
+                // iterate over the range, dim 0 fastest (same order as VolIterator)
+                s.ijk = s.sub_starts;
+                while (true)
+                {
+                    size_t idx      = 0;
+                    size_t stride   = 1;
+                    for (auto i = 0; i < dom_dim; i++)
+                    {
+                        idx     += s.ijk(i) * stride;
+                        stride  *= t.nctrl_pts(i);
+                    }
+
+                    // ownership and local knots, from the cache if possible
+                    const T*    knots = nullptr;
+                    bool        owned;
+                    if (tc)
+                    {
+                        size_t                      j       = tc->t_ofst[k] + idx;
+                        std::atomic<unsigned char>& state   = tc->state[j];
+                        T*                          cknots  = &tc->knots[j * kstride];
+                        unsigned char               st      = state.load(std::memory_order_acquire);
+                        if (st >= 2)                                                // cached
+                        {
+                            owned = (st == 2);
+                            knots = cknots;
+                        }
+                        else
+                        {
+                            unsigned char expected = 0;
+                            if (st == 0 && state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+                            {
+                                owned = compute(k, t, cknots);                      // this thread fills the entry
+                                state.store(owned ? 2 : 3, std::memory_order_release);
+                                knots = cknots;
+                            }
+                            else                                                    // being filled by another thread
+                            {
+                                owned = compute(k, t, s.knots.data());
+                                knots = s.knots.data();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        owned = compute(k, t, s.knots.data());
+                        knots = s.knots.data();
+                    }
+
+                    if (owned)
+                    {
+                        // product of basis functions in each dimension
+                        T B = 1.0;
+                        for (auto i = 0, ofst = 0; i < dom_dim; ofst += p(i) + 2, i++)
+                            B *= mfa_data.OneBasisFun(i, param(i), knots + ofst, s.N.data());
+                        f((TensorIdx)k, idx, B);
+                    }
+
+                    // next control point in the range
+                    int i = 0;
+                    for (; i < dom_dim; i++)
+                    {
+                        if (s.ijk(i) < s.sub_ends(i))
+                        {
+                            s.ijk(i)++;
+                            break;
+                        }
+                        s.ijk(i) = s.sub_starts(i);
+                    }
+                    if (i == dom_dim)
+                        break;
+                }       // control points in the tensor
+            }       // tensors
         }
 
         // range of control points of tensor t (local multidim indices) whose basis functions can be nonzero at param
@@ -1507,137 +1686,16 @@ namespace mfa
             contribs.clear();
             B_sum = 0.0;
 
-            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
+            TmeshCtrlPts(param, [&](TensorIdx k, size_t idx, T B)                   // same control points as VolPt_tmesh
             {
-                const TensorProduct<T>& t = tmesh.tensor_prods[k];
-
-                VectorXi        sub_starts(dom_dim);
-                VectorXi        sub_ends(dom_dim);
-                VectorXi        sub_sizes(dom_dim);
-                VectorXi        ijk(dom_dim);
-
-                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
-                    continue;
-                for (auto i = 0; i < dom_dim; i++)
-                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-
-                VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
-                vector<KnotIdx> ctrl_anchor(dom_dim);
-                vector<vector<KnotIdx>> local_knot_idxs(dom_dim);
-
-                while (!vol_iterator1.done())
-                {
-                    vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
-                    tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
-                    size_t idx = vol_iterator1.ijk_idx(ijk);
-
-                    if (!OwnsAnchor(k, ctrl_anchor))                                // same rule as VolPt_tmesh
-                    {
-                        vol_iterator1.incr_iter();
-                        continue;
-                    }
-
-                    tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
-
-                    T B = 1.0;
-                    for (auto i = 0; i < dom_dim; i++)
-                    {
-                        vector<T> local_knots(p(i) + 2);
-                        for (auto n = 0; n < local_knot_idxs[i].size(); n++)
-                            local_knots[n] = tmesh.all_knots[i][local_knot_idxs[i][n]];
-                        B *= mfa_data.OneBasisFun(i, param(i), local_knots);
-                    }
-
-                    B *= t.weights(idx);
-                    if (B != 0.0)
-                        contribs.push_back({ (TensorIdx)k, idx, B });
-                    B_sum += B;
-
-                    vol_iterator1.incr_iter();
-                }
-            }
+                B *= tmesh.tensor_prods[k].weights(idx);
+                if (B != 0.0)
+                    contribs.push_back({ k, idx, B });
+                B_sum += B;
+            });
         }
 
 #endif  // MFA_RESOLVE_PARENT_BAND
-
-#ifdef MFA_DEBUG_STAGES
-        // debug: trace of every step of VolPt_tmesh at one parameter point, as lines of text
-        // uses the same logic as VolPt_tmesh, but records all intermediate decisions
-        void DebugTraceVolPt(
-                const VectorX<T>&       param,
-                vector<string>&         lines) const
-        {
-            auto& dom_dim   = mfa_data.dom_dim;
-            auto& tmesh     = mfa_data.tmesh;
-            auto& all_knots = tmesh.all_knots;
-            auto& p         = mfa_data.p;
-
-            lines.clear();
-            // knot index to value helper, for printing
-            auto kv = [&](int dim, KnotIdx k) { return fmt::format("{}({:.5f})", k, all_knots[dim][k]); };
-
-            lines.push_back(fmt::format("deepest tensor at param: {}", tmesh.find_tensor(param)));
-
-            T B_sum = 0.0;
-            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)
-            {
-                const TensorProduct<T>& t = tmesh.tensor_prods[k];
-
-                VectorXi        sub_starts(dom_dim);
-                VectorXi        sub_ends(dom_dim);
-                VectorXi        sub_sizes(dom_dim);
-                VectorXi        ijk(dom_dim);
-
-                if (!TensorCtrlRange(t, param, sub_starts, sub_ends))
-                {
-                    lines.push_back(fmt::format("tensor {} (level {}): no control points in range", k, t.level));
-                    continue;
-                }
-                lines.push_back(fmt::format("tensor {} (level {}): sub_starts [{}] sub_ends [{}] nctrl [{}]",
-                            k, t.level, fmt::join(sub_starts, ","), fmt::join(sub_ends, ","), fmt::join(t.nctrl_pts, ",")));
-                for (auto i = 0; i < dom_dim; i++)
-                    sub_sizes(i) = sub_ends(i) - sub_starts(i) + 1;
-
-                VolIterator vol_iterator1(sub_sizes, sub_starts, t.nctrl_pts);
-                vector<KnotIdx> ctrl_anchor(dom_dim);
-                vector<vector<KnotIdx>> local_knot_idxs(dom_dim);
-
-                while (!vol_iterator1.done())
-                {
-                    vol_iterator1.idx_ijk(vol_iterator1.cur_iter(), ijk);
-                    tmesh.ctrl_pt_anchor(t, ijk, ctrl_anchor);
-                    size_t idx = vol_iterator1.ijk_idx(ijk);
-                    if (!OwnsAnchor(k, ctrl_anchor))                                // same rule as VolPt_tmesh
-                    {
-                        vol_iterator1.incr_iter();
-                        continue;
-                    }
-                    tmesh.knot_intersections(ctrl_anchor, local_knot_idxs);
-
-                    T B = 1.0;
-                    string lk;
-                    for (auto i = 0; i < dom_dim; i++)
-                    {
-                        vector<T> local_knots(p(i) + 2);
-                        lk += fmt::format(" dim{}:", i);
-                        for (auto n = 0; n < local_knot_idxs[i].size(); n++)
-                        {
-                            local_knots[n] = all_knots[i][local_knot_idxs[i][n]];
-                            lk += fmt::format(" {:.5f}", local_knots[n]);
-                        }
-                        B *= mfa_data.OneBasisFun(i, param(i), local_knots);
-                    }
-                    B *= t.weights(idx);
-                    B_sum += B;
-                    if (B != 0.0)
-                        lines.push_back(fmt::format("  tensor {} row {} ijk [{}] anchor [{},{}] B {:.6e} local knots{}",
-                                    k, idx, fmt::join(ijk, ","), kv(0, ctrl_anchor[0]), dom_dim > 1 ? kv(1, ctrl_anchor[1]) : string(""), B, lk));
-                    vol_iterator1.incr_iter();
-                }
-            }
-            lines.push_back(fmt::format("B_sum {:.6e}", B_sum));
-        }
-#endif  // MFA_DEBUG_STAGES
 
 #endif      // overlays version
 

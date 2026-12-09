@@ -2996,10 +2996,6 @@ namespace mfa
                     probe_param(1) = input.params->param_grid[1][pj];
                     Decoder<T> dec(mfa_data, 0);
                     dec.VolPt_tmesh_contribs(probe_param, probe_before, probe_bsum_before);
-                    vector<string> trace;
-                    dec.DebugTraceVolPt(probe_param, trace);
-                    for (auto& s : trace)
-                        fmt::print(stderr, "[PROBE_TRACE] iter {} before: {}\n", iter, s);
                 }
                 auto report_probe = [&](const char* stage)
                 {
@@ -3009,10 +3005,6 @@ namespace mfa
                     vector<Contrib> after;
                     T bsum;
                     dec.VolPt_tmesh_contribs(probe_param, after, bsum);
-                    vector<string> trace;
-                    dec.DebugTraceVolPt(probe_param, trace);
-                    for (auto& s : trace)
-                        fmt::print(stderr, "[PROBE_TRACE] iter {} after: {}\n", iter, s);
                     auto val = [&](const vector<Contrib>& c, T bs)
                     {
                         T v = 0.0;

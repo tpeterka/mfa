@@ -581,6 +581,26 @@ namespace mfa
             }
         }
 
+        // deepest tensor containing n-d knot in index space (last tensor in the knot_tensors hash map)
+        // same as the last entry of lookup_tensor(), without copying the vector of tensors
+        // returns false if the knot is not hashed
+        bool lookup_deepest_tensor(const vector<KnotIdx>&   pt,             // target knot in index space
+                                   TensorIdx&               t_idx) const    // (output) deepest tensor idx if found
+        {
+            size_t idx      = 0;
+            size_t stride   = 1;
+            for (auto i = 0; i < dom_dim_; i++)
+            {
+                idx     += pt[i] * stride;
+                stride  *= all_knots[i].size();
+            }
+            auto it = knot_tensors.find(idx);
+            if (it == knot_tensors.end() || it->second.empty())
+                return false;
+            t_idx = it->second.back();
+            return true;
+        }
+
         // ----- knots ----- //
 
         // initialize knots

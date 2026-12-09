@@ -814,15 +814,24 @@ namespace mfa
                 const vector<T>&        loc_knots) const    // local knot vector
         {
             vector<T> N(p(cur_dim) + 1);                    // triangular table result
-            const vector<T>& U = loc_knots;                 // alias for knot vector for current dimension
+            return OneBasisFun(cur_dim, u, loc_knots.data(), N.data());
+        }
 
+        // same as above, without allocation: local knot vector U (p + 2 values) and scratch space N (p + 1 values)
+        // provided by the caller
+        T OneBasisFun(
+                int                     cur_dim,            // current dimension
+                T                       u,                  // parameter value
+                const T*                U,                  // local knot vector (p + 2 values)
+                T*                      N) const            // scratch space (p + 1 values)
+        {
             // corner case: 1 at right edge of local knot vector
             if (u == 1.0)
             {
                 bool edge = true;
                 for (auto j = 0; j < p(cur_dim) + 1; j++)
                 {
-                    if (loc_knots[1 + j] != 1.0)
+                    if (U[1 + j] != 1.0)
                     {
                         edge = false;
                         break;
