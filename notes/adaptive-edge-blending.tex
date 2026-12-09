@@ -9,7 +9,7 @@
 
 \title{Adaptive Overlays: Reducing Error at Child Tensor Edges}
 \author{MFA development notes}
-\date{December 2026 (commits \texttt{eb15099}, \texttt{55e10cc}, \texttt{3f3067f})}
+\date{December 2026 (commits \texttt{eb15099}, \texttt{55e10cc}, \texttt{3f3067f}; free sums \texttt{6639462})}
 
 \begin{document}
 \maketitle
@@ -22,13 +22,200 @@ cause is the blending zone at each child tensor edge. When a child tensor is add
 child is solved; its parent (level $\ell-1$) is frozen. Near the child edge the decoded value mixes child and parent
 basis functions. In that zone, neither tensor alone was fit to reproduce the data, so the composite model can be worse
 there than either tensor alone. This matters most when the edge falls on a steep feature of the input. Two
-complementary fixes were added, both now on by default. A third approach and three variants of the first were tried
-and dropped.
+complementary fixes were added (the re-solve is now off by default; see the update below). (Three variants of the re-solve were also tried and removed;
+they can be recovered from commit \texttt{55e10cc}.)
 
 (In the separable child solve, the constraint from the parent is applied only in dimension 0. That is intentional and
 was not changed.)
 
-\section{Parent band re-solve (\texttt{MFA\_RESOLVE\_PARENT\_BAND}, on)}
+\textbf{Update.} Much of the edge error turned out to come from a normalization error in the separable child solve,
+not from the one-sided solve itself. Section~\ref{sec:freesum} describes it and the fix
+(\texttt{MFA\_SEP\_FREE\_SUM}, on). With that fix the separable child solve reproduces the unified (all dimensions at
+once) child solve, and the parent band re-solve of Section~\ref{sec:resolve} no longer improves the max error, so it is
+now off by default. Section~\ref{sec:resolve} is kept as a record; edge avoidance (Section~\ref{sec:edge}) is still
+on.
+
+\section{Separable child solve: higher-dimension free sums (\texttt{MFA\_SEP\_FREE\_SUM}, on)}
+\label{sec:freesum}
+
+\subsection{Symptom}
+
+In the old T-mesh code, a separable child solve with constraints in dimension 0 only gave the same result as the
+unified solve (LDAV23, Sec.~5.2.2 and Table~3). That is why the scheme was carried over to overlays. In overlays it did
+not match. A scratch diagnostic that runs both solves on every child and compares the control points
+($|P_\mathrm{sep}-P_\mathrm{uni}|$) found:
+\begin{itemize}
+  \item children whose interior edges are all in dimension 0: $P_\mathrm{sep}=P_\mathrm{uni}$ to about $10^{-14}$;
+  \item children with an interior edge in dimension 1: extra separable error confined to about one child span of that
+    edge. For example, psinc3-q2 tensor 4 had max error $1.76\times10^{-2}$ separable vs.\ $3.96\times10^{-3}$
+    unified, and psinc4-q2 tensor 5 had $2.32\times10^{-2}$ vs.\ $4.8\times10^{-4}$.
+\end{itemize}
+This extra error caused extra refinement (psinc3-q2: 13 tensors instead of 5 with the re-solve off).
+
+\subsection{The free sums $S_i$}
+
+Take a 2-d child tensor $t$. The dimension-0 pass fits one curve at a time, i.e.\ one row of input points at a fixed
+parameter $v$. Let $i$ index the control points of $t$ in $u$. Define
+\[
+  S_i(v) = \sum_j N_j^{(i)}(v),
+\]
+where $j$ runs over the control points of $t$ in $v$ and $N_j^{(i)}$ is the $v$ basis function of control point
+$(i,j)$, with its local knot vector from \texttt{knot\_intersections\_dim} at anchor $(i,j)$. In 3-d,
+$S_i = S_i^v(v)\, S_i^w(w)$. $S_i$ is how much of the partition of unity the child's own free basis functions supply in
+the higher dimensions at the curve being fitted.
+\begin{itemize}
+  \item Inside the child, away from its edges in $v$, the child's $v$ functions form a complete B-spline basis, so
+    $S_i(v)=1$.
+  \item Within about one child span of an interior dimension-1 edge, some functions that overlap $v$ are missing from
+    $t$. Those are ancestor functions, which enter as constraints. So $S_i(v)<1$, and the constraint functions
+    $N_c(u,v)$ make up the difference.
+  \item If the local knot vectors in $v$ do not depend on the $u$ anchor, $S_i$ is the same for every $i$. It can vary
+    with $i$ where T-mesh knot intersections differ between columns, so it is computed per column.
+\end{itemize}
+
+\subsection{Where $S_i$ enters the solve}
+
+The unified solve normalizes each input point $(u,v)$ by the full-dimensional sum
+\[
+  B(u,v) = \sum_{i,j} N_i(u) N_j(v) + \sum_c N_c(u,v) = \sum_i N_i(u)\, S_i(v) + \sum_c N_c(u,v).
+\]
+\begin{itemize}
+  \item \textbf{Old dimension-0 pass.} It divided each row by $\sum_i N_i(u) + \sum_c N_c(u,v)$, which implicitly
+    assumes $S_i=1$. Near a dimension-1 edge this is larger than $B$, so free and constraint parts are weighted
+    wrongly against each other and the intermediate control points are wrong. The dimension-1 pass was correct.
+  \item \textbf{New dimension-0 pass.} It divides each row by $\sum_i N_i(u)\,S_i(v) + \sum_c N_c(u,v) = B(u,v)$. The
+    numerator is unchanged, so the unknowns of this pass are the unnormalized partial sums
+    \[
+      E_i(v) = \sum_j N_j(v)\, P_{ij}.
+    \]
+  \item \textbf{Higher-dimension passes.} They fit $E_i(v)$ by ordinary least squares with the plain $N_j(v)$ and no row
+    normalization. Normalizing in $v$ would divide by $S_v$ a second time, because $B$ already includes it.
+\end{itemize}
+A first attempt that instead multiplied the free columns by $S_i$ before the usual normalization made things much
+worse (psinc4-q2 max error 0.47). It changes the numerator too, so the dimension-0 unknowns no longer mean $E_i$, and
+the dimension-1 pass fits the wrong target.
+
+\subsection{When separable equals unified}
+
+The unified problem is
+\[
+  \min_P \sum_{(u,v)} \Bigl( R(u,v) - \sum_{i,j} N_i(u) N_j(v) P_{ij} \big/ B(u,v) \Bigr)^2 ,
+\]
+where $R$ is the input data minus the constraint contribution. The two-stage solve gives the same answer when the system
+matrix is a Kronecker product, i.e.\ when $B(u,v)$ factors as $b_u(u)\,b_v(v)$. The most likely way that holds here is
+$B\equiv1$: the child's free functions plus the ancestors' constraint functions form a partition of unity, the problem
+is plain $N_u\otimes N_v$ least squares, and the stages separate exactly. The diagnostic agrees ($|P_\mathrm{sep} -
+P_\mathrm{uni}|\approx10^{-14}$ on every tensor, including dimension-1 edge and corner regions), but $B\equiv1$ was
+inferred from that agreement, not checked directly. Where $B$ is not separable, the two-stage solve would be only
+approximate, and so would the old code.
+
+\subsection{Implementation and caveats}
+\begin{itemize}
+  \item \texttt{FreeSumHigherDims} (\texttt{encode.hpp}) computes $S_i$ at the curve's actual parameters (saved before
+    the clamping used to find anchors), once per column and only for dimension 0. A binary search finds the first
+    control point whose support reaches the parameter. Scanning every control point instead tripled encode time on
+    s3d2d.
+  \item \texttt{FreeCtrlPtCurve} returns the $S_i$; \texttt{ComputeCtrlPtCurve} applies the new normalization.
+  \item In 3-d, the product $S^v S^w$ assumes each higher dimension's local knots do not depend on the anchor in the
+    other higher dimensions. psinc4-3d gives the same max error with and without the re-solve, but the 3-d S3D
+    runs have not been done.
+  \item Why the old T-mesh code matched without this fix is unverified; a likely reason is $S_v\approx1$ there.
+\end{itemize}
+
+\subsection{Effect}
+
+With \texttt{MFA\_SEP\_FREE\_SUM} on, separable and unified agree to all printed digits on psinc3/4, q2 and q3, at
+separable cost (psinc3-q2: 0.10~s vs.\ 3.7~s unified). See Section~\ref{sec:results2} for the full set.
+
+\section{Parent band re-solve (\texttt{MFA\_RESOLVE\_PARENT\_BAND}, now off)}
+\label{sec:resolve}
+
+(Written when the re-solve was on by default. Item~4 of Section~\ref{sec:whyresolve} is largely explained by
+Section~\ref{sec:freesum}: the separable solve did not just omit the parent term along dimension-1 edges, it
+normalized the free part wrongly there.)
+
+\subsection{Background: Forsey--Bartels overlays}
+
+Our overlays are inspired by Forsey and Bartels, \emph{Hierarchical B-Spline Refinement}, SIGGRAPH 1988. That paper
+is about interactive editing of surfaces; it does not fit data and has no least squares solve. Refining a
+tensor-product surface by knot insertion (the Oslo algorithm) changes control points far from the region of interest.
+The paper keeps refinement local as follows.
+\begin{itemize}
+  \item \textbf{The overlay starts as an exact copy of the parent.} Its control points $W$ are computed from the
+    parent control points $V$ by refinement, so before any edit the overlay surface equals the parent surface.
+  \item \textbf{A boundary ring of the overlay's own control points stays fixed.} To move one control point, the
+    overlay keeps $1+2(k-1) = 2p+1$ control points per dimension around it ($k = p+1$ is the order). Only the interior
+    control points move; a ring $p$ deep in every dimension stays at its refined values. For edits that move several
+    control points, the overlay must enclose the union of the single-point overlays. The ``constraints from the
+    parent'' are therefore overlay control points inside the overlay, held at the refined parent values, not parent
+    control points outside it.
+  \item \textbf{Evaluation uses the deepest tensor at each point.} ``Rendering proceeds for any point on the surface
+    using reference and offset information at the lowest level of the tree containing that point.'' Inside an overlay
+    the surface is an ordinary tensor product of the overlay's own control points. Because of the fixed ring, the
+    overlay meets the parent at its boundary with the full continuity of the spline, and nothing outside the overlay
+    changes. The parent is never modified.
+  \item \textbf{Offset referencing.} Each overlay control point is stored as $W = R + O$, a reference $R$ derived
+    from the parent surface plus an offset $O$, so that later edits of the parent carry the overlays along.
+\end{itemize}
+
+\subsection{How our overlays differ}
+
+\begin{center}
+\small
+\begin{tabular}{p{0.24\textwidth}p{0.33\textwidth}p{0.36\textwidth}}
+\toprule
+ & Forsey--Bartels & ours \\
+\midrule
+child initial values & exact refinement of the parent & none; least squares fit only \\
+fixed values in the child solve & ring of $p$ \emph{child} control points inside the child, all dimensions &
+  \emph{ancestor} control points owned outside the child, within $p$ knots of it, dimension 0 only \\
+child control points at its edge & fixed & free \\
+control points per anchor & one & one (from the deepest tensor containing the anchor) \\
+local knot vector of a basis function & the overlay's own knots & mixed: walking out from the anchor, each knot line
+  comes from the deepest tensor containing it, so parent knots outside the child and child knots inside \\
+control points that act at a point near a child edge & the deepest tensor's only &
+  every anchor whose basis function is nonzero there, from parent and child, normalized by $\sum B$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Both schemes are ``deepest tensor wins'', but at different granularity. Ours resolves ownership per anchor: an anchor
+has one control point, from the deepest tensor containing it (\texttt{OwnsAnchor} in \texttt{decode.hpp}), and one
+basis function, whose local knots follow the deepest tensor at each knot line (\texttt{next\_inter\_dim} in
+\texttt{overlays.hpp}). Nothing combines two control points or two anchors. Forsey--Bartels resolves ownership per
+evaluation point. In ours, a parent-owned anchor just outside a child has support that reaches into the child, and a
+child-owned anchor just inside has support that reaches out. This is the evaluation rule of T-splines.
+
+\subsection{Why the parent must be re-solved}
+\label{sec:whyresolve}
+
+Given these differences, a parent re-solve is expected, not a surprise. In Forsey--Bartels it would never be needed.
+\begin{enumerate}
+  \item \textbf{A shared band.} Within about $(p+1)/2$ spans on each side of a child edge, the surface depends on both
+    parent and child control points. Changing either one changes the surface on the other side of the edge.
+  \item \textbf{Adding a child changes the parent's basis.} The local knot vectors of parent anchors near the edge
+    pick up the child's knot lines, so the parent basis functions change shape there, even though no parent control
+    point changes. The parent's earlier fit near the edge is no longer a fit of the current model.
+  \item \textbf{A one-sided solve.} The child solve fits the data in the shared band while holding the parent fixed.
+    The least squares optimum in the band generally needs the parent control points to move as well. This is what
+    \texttt{ResolveParentBands} does.
+  \item \textbf{Constraints in dimension 0 only.} The parent control points that act near the child form a frame
+    around it, not a box, which does not fit a separable solve exactly. Applying them only in dimension 0 is an
+    approximation: along child edges in the other dimensions, the child is fit with no parent term, while the decoder
+    includes parent control points there.
+  \item \textbf{No nesting guarantee.} With refinement and per-point replacement, the coarse surface stays exactly
+    representable after a child is added. With our per-anchor rule that is not guaranteed, so adding a child can make
+    the best possible fit near its edge worse than before. This matches the observation that the composite model
+    near an edge can be worse than either tensor alone.
+\end{enumerate}
+
+On separability: a fit of gridded data to a tensor-product space separates exactly when the free control points form
+a box and the fixed values are zero. A Forsey--Bartels style child (solve for the change of the interior control
+points against the residual of the parent, with a ring of $p$ child control points fixed in every dimension) satisfies
+this in all dimensions. It is more separable than our current scheme. The cost is that a child cannot reduce error
+within about $p$ child spans of its own edge, so children need margins at least that wide.
+
+\subsection{The re-solve}
 
 After \texttt{AddNewTensors} adds the children of a level, \texttt{ResolveParentBands} (in \texttt{encode.hpp}) jointly
 re-fits the control points on both sides of every new child edge. For each parent with new children:
@@ -63,6 +250,7 @@ data support. Its cost is small: about 8\% of encode time on the 2-d S3D slice, 
 cases.
 
 \section{Edge avoidance (\texttt{MFA\_EDGE\_AVOID\_GRADIENT} on, \texttt{MFA\_EDGE\_AVOID\_ERROR} off)}
+\label{sec:edge}
 
 The re-solve can be poor where a thin parent band sits on a sharp feature. Edge avoidance prevents that by moving the
 blending zone. Before new tensors are added, \texttt{AdjustEdges} examines each interior edge of each candidate child
@@ -84,29 +272,7 @@ the parent is left.
     is off.
 \end{itemize}
 
-\section{Tried and removed (in commit \texttt{55e10cc}, removed in \texttt{3f3067f})}
-
-Diagnostics on the re-solve system (still printed under \texttt{MFA\_DEBUG\_ADAPTIVE}) found the following:
-\begin{itemize}
-  \item No weakly coupled columns.
-  \item Conditioning of $10^4$--$10^6$ at deep s3d2d-q3 levels. This is harmless cancellation, not an instability.
-  \item The psinc4-q3 regression (re-solve alone) comes from the trade-off between max and sum-of-squares error in least
-    squares: the solve lowers the total error but pushes a few points over the limit.
-\end{itemize}
-Three remedies were tried:
-\begin{itemize}
-  \item \textbf{Iteratively reweighted least squares} (\texttt{MFA\_RESOLVE\_IRLS}): increase the weights of points
-    over the limit and keep the best iterate.
-  \item \textbf{Step scaling} (\texttt{MFA\_RESOLVE\_LINESEARCH}): use $\alpha\Delta P$ with $\alpha\in[0,1]$ chosen
-    to minimize the max error.
-  \item \textbf{Lambda increase} (\texttt{MFA\_RESOLVE\_COND\_MAX}): raise $\lambda$ until the conditioning estimate
-    is below a bound.
-\end{itemize}
-Reweighting with step scaling fixed psinc4-q3 and gave s3d2d-q2 $9.99\times10^{-3}$, but did not help s3d2d-q3 and
-cost up to $1.5\times$ encode time. Edge avoidance fixes psinc4-q3 more cheaply. The lambda increase changed nothing.
-All three were removed; they can be recovered from \texttt{55e10cc}.
-
-\section{Results}
+\section{Results before \texttt{MFA\_SEP\_FREE\_SUM}}
 
 Normalized max error (compression ratio), and encode time in seconds where noted. All runs used the TBB build, in one
 session. The cases are those in \texttt{tests/adaptive-tests.sh}, error limit $10^{-2}$. Compression and tensor counts
@@ -142,14 +308,62 @@ The 3-d S3D subset (\texttt{gridded\_3d}, last two commands in \texttt{tests/ada
 run) also improves with the default: the normalized max error goes from $3.8\times10^{-2}$ to $1.9\times10^{-2}$ for
 degree 2 and from $9.2\times10^{-2}$ to $1.5\times10^{-2}$ for degree 3.
 
+\section{Results with \texttt{MFA\_SEP\_FREE\_SUM}}
+\label{sec:results2}
+
+Same cases and build as above, \texttt{MFA\_EDGE\_AVOID\_GRADIENT} on, run sequentially in one session. Each cell is
+tensors, compression ratio, normalized max error, normalized RMS error, encode time (s). The first column is the new
+default.
+
+\begin{center}
+\footnotesize
+\begin{tabular}{llll}
+\toprule
+case & \textbf{free sum, re-solve off (default)} & free sum, re-solve on & old default (re-solve on) \\
+\midrule
+psinc1-q2    & 5, 2.24, 9.568e-3, 1.769e-3, 0.14 & 5, 2.24, 9.563e-3, 1.769e-3, 0.15 & 5, 2.24, 9.569e-3, 1.770e-3, 0.13 \\
+psinc1-q3    & 5, 1.94, 7.156e-3, 1.758e-3, 0.21 & 5, 1.94, 7.156e-3, 1.758e-3, 0.19 & 5, 1.94, 7.156e-3, 1.758e-3, 0.14 \\
+psinc2-q2    & 5, 2.24, 7.750e-3, 1.577e-3, 0.14 & 5, 2.24, 7.750e-3, 1.577e-3, 0.15 & 5, 2.24, 7.750e-3, 1.578e-3, 0.12 \\
+psinc2-q3    & 5, 2.40, 1.099e-2, 2.310e-3, 0.16 & 5, 2.40, 1.099e-2, 2.308e-3, 0.17 & 5, 2.40, 1.097e-2, 2.311e-3, 0.13 \\
+psinc3-q2    & 5, 4.05, 9.652e-3, 1.953e-3, 0.10 & 5, 4.05, 9.664e-3, 1.953e-3, 0.10 & 5, 4.16, 9.781e-3, 1.958e-3, 0.08 \\
+psinc3-q3    & 5, 3.80, 1.893e-2, 3.007e-3, 0.12 & 5, 3.80, 1.893e-2, 3.006e-3, 0.13 & 5, 3.80, 1.878e-2, 3.045e-3, 0.10 \\
+psinc4-q2    & 5, 10.87, 8.088e-3, 8.54e-4, 0.05 & 5, 10.87, 8.088e-3, 8.02e-4, 0.06 & 5, 11.02, 8.089e-3, 8.33e-4, 0.05 \\
+psinc4-q3    & 5, 8.56, 3.289e-2, 1.743e-3, 0.07 & 5, 8.56, 3.289e-2, 1.738e-3, 0.08 & 5, 8.56, 3.289e-2, 1.740e-3, 0.07 \\
+psinc4-3d-q2 & 5, 57.19, 8.027e-3, 4.56e-4, 5.9 & 5, 57.19, 8.027e-3, 4.50e-4, 7.6 & 5, 57.19, 8.027e-3, 4.52e-4, 8.1 \\
+psinc4-3d-q3 & 5, 35.34, 2.404e-2, 5.52e-4, 15.4 & 5, 35.34, 2.404e-2, 5.52e-4, 23.3 & 5, 35.34, 2.404e-2, 5.61e-4, 21.5 \\
+s3d2d-q2     & 18, 16.81, 9.667e-3, 1.036e-3, 5.2 & 18, 18.78, 9.674e-3, 1.033e-3, 5.0 & 18, 18.88, 9.674e-3, 1.050e-3, 4.7 \\
+s3d2d-q3     & 15, 17.31, \textbf{5.366e-2}, 1.123e-3, 6.4 & 15, 17.31, 5.797e-2, 1.128e-3, 6.8 & 15, 17.31, 5.797e-2, 1.191e-3, 6.2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item With the free sum, the re-solve never improves the max error by more than 0.05\%, and makes s3d2d-q3 worse
+    (5.80e-2 vs.\ 5.37e-2). It improves RMS by up to 6\% (psinc4-q2) and costs up to 50\% more encode time
+    (psinc4-3d-q3). It is therefore off by default; the code remains.
+  \item Compared with the old default, the new default's max error is lower or within 0.05\%, except psinc3-q3
+    (1.893e-2 vs.\ 1.878e-2, +0.8\%) and psinc2-q3 (+0.15\%). s3d2d-q3 improves by 7\%. Encode time is lower on 3-d (psinc4-3d-q3 15.4~s vs.\ 21.5~s) and
+    slightly higher on 2-d psinc (tens of ms).
+  \item Compression varies from run to run (TBB); s3d2d-q2 has ranged 16.8--18.9 with the same max error.
+  \item Decode time is unchanged (0.002--0.004~s on 2-d psinc, 0.09--0.12~s on s3d2d, 0.16--0.40~s on psinc4-3d).
+\end{itemize}
+
 \section{Open issues}
 \begin{itemize}
-  \item \textbf{s3d2d-q3} is still $4\times$ above the limit ($4.38\times10^{-2}$). The remaining bad points are in
-    bands next to the global domain boundary (input index around $[158\text{--}167, 0]$), inside deep (level 4--6)
-    children. Refinement stops there because the knot spans have too few input points to split.
+  \item \textbf{s3d2d-q3} is still above the limit: $5.37\times10^{-2}$ with the new default. (The $4.38\times10^{-2}$
+    above was from an earlier session; later runs of the old default gave $5.80\times10^{-2}$.) The worst points are
+    next to the global domain boundary $v=0$, at input index $[158\text{--}167, 0]$. With the new default, the max error
+    is at $[166,0]$ in tensor 7 (level 6) after the level that adds tensors 7--14 ($6.36\times10^{-2}$), and at
+    $[158,0]$ in tensor 5 after the last level adds tensor 15 ($5.37\times10^{-2}$, which was $9.4\times10^{-3}$ the
+    round before). With the re-solve on, tensor 14 (a child of tensor 7 with a coincident edge) made $[158,0]$ worse
+    because the re-solve skipped points next to coincident edges. With the re-solve off that path is gone, but
+    adding a child still makes a nearby point worse: 15 points regress in the last level, 7 of them in a parent
+    region outside the children. Widening the re-solve band is moot while the re-solve is off.
   \item \textbf{psinc4-q3} stays at the baseline $3.29\times10^{-2}$.
   \item 3-d S3D (degree 2 and 3) improves substantially but is still $1.5$--$2\times$ above the limit.
   \item A term in the re-solve that also keeps the parent accurate on its own was considered and deferred.
+  \item $B\equiv1$ (Section~\ref{sec:freesum}) is inferred, not checked directly; 3-d S3D has not been run with
+    \texttt{MFA\_SEP\_FREE\_SUM}.
 \end{itemize}
 
 \section{Where things are}
@@ -159,12 +373,14 @@ degree 2 and from $9.2\times10^{-2}$ to $1.5\times10^{-2}$ for degree 3.
     \begin{itemize}
       \item call sites in \texttt{OverlaysAdaptiveEncode}: edge adjustment before \texttt{CheckNewTensors}, re-solve
         after \texttt{AddNewTensors};
+      \item \texttt{FreeSumHigherDims}, \texttt{FreeCtrlPtCurve}, \texttt{ComputeCtrlPtCurve} (free sums);
       \item \texttt{ResolveParentBands} and its tuning macros;
       \item \texttt{AdjustEdges}, \texttt{EdgeSteepness}, \texttt{ComputeEdgeErrors};
       \item \texttt{DebugGlobalError} (debug only), which reports the global max error and the worst point after each
         level.
     \end{itemize}
-  \item \texttt{include/mfa/decode.hpp}: \texttt{VolPt\_tmesh\_contribs}.
+  \item \texttt{include/mfa/decode.hpp}: \texttt{VolPt\_tmesh\_contribs} (compiled when the re-solve or
+    \texttt{MFA\_DEBUG\_STAGES} is on).
   \item \texttt{tests/adaptive-tests.sh}: the benchmark command lines.
 \end{itemize}
 Tuning macros can be overridden at compile time, e.g.\ \texttt{-DMFA\_EDGE\_STEEP\_FACTOR=4}. To disable a feature,

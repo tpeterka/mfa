@@ -1659,7 +1659,7 @@ namespace mfa
             return true;
         }
 
-#ifdef MFA_RESOLVE_PARENT_BAND
+#if defined(MFA_RESOLVE_PARENT_BAND) || defined(MFA_DEBUG_STAGES)
 
         // one control point contribution to a decoded point
         struct CtrlPtContrib
@@ -1695,7 +1695,7 @@ namespace mfa
             });
         }
 
-#endif  // MFA_RESOLVE_PARENT_BAND
+#endif  // MFA_RESOLVE_PARENT_BAND || MFA_DEBUG_STAGES
 
 #endif      // overlays version
 

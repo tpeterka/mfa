@@ -1196,6 +1196,40 @@ namespace mfa
 
             // find matrix of free control point basis functions
             double t0 = MPI_Wtime();
+
+#if defined(MFA_OVERLAYS) && defined(MFA_SEP_FREE_SUM)
+
+            // see MFA_SEP_FREE_SUM in mfa.hpp
+            // first dim: unknowns are E_i = sum over higher dims of free basis functions * control points (not normalized);
+            // row normalization uses the full blending denominator sum_i N_i * S_i + sum Ncons, where S_i is the sum of the
+            // free basis functions in the higher dims for column i
+            // higher dims: unnormalized least squares fit of the free basis functions to E (no row normalization)
+            VectorX<T> free_sums;
+            FreeCtrlPtCurve(dim, t_idx, start_ijk, nin_pts(dim), Nfree, dim == 0 ? &free_sums : NULL);
+            free_time   += (MPI_Wtime() - t0);
+            t0          = MPI_Wtime();
+
+            if (dim == 0)
+            {
+                for (auto i = 0; i < Nfree.rows(); i++)
+                {
+                    T sum = Nfree.row(i).dot(free_sums.transpose());
+                    if (cons_type != ConsType::MFA_NO_CONSTRAINT && Ncons.rows() > i)
+                        sum += Ncons.row(i).sum();
+                    if (sum > 0.0)
+                    {
+                        Nfree.row(i) /= sum;
+                        if (cons_type != ConsType::MFA_NO_CONSTRAINT && Ncons.rows() > i)
+                            Ncons.row(i) /= sum;
+                    }
+                    else
+                        fmt::print(stderr, "ComputeCtrlPtCurve(): row {} has 0.0 row sum for free and constraint basis functions in dim {} start_ijk [{}] nin_pts [{}]\n",
+                                i, dim, start_ijk.transpose(), nin_pts.transpose());
+                }
+            }
+
+#else
+
             FreeCtrlPtCurve(dim, t_idx, start_ijk, nin_pts(dim), Nfree);
 
             // timing
@@ -1246,6 +1280,8 @@ namespace mfa
 
 #endif
 
+#endif      // MFA_SEP_FREE_SUM
+
             norm_time += (MPI_Wtime() - t0);                    // timing
 
             // R is the right hand side needed for solving N * P = R
@@ -1257,6 +1293,68 @@ namespace mfa
             P = (Nfree.transpose() * Nfree).ldlt().solve(Nfree.transpose() * R);
             solve_time += (MPI_Wtime() - t0);
         }
+
+#if defined(MFA_OVERLAYS) && defined(MFA_SEP_FREE_SUM)
+
+        // sum of the free basis functions of tensor t in the dims higher than the current dim, evaluated at param,
+        // for the column of control points through the given anchor in the current dim
+        // computed as the product over higher dims k of the 1-d sums over the control points of t in dim k
+        // (exact when the local knot vectors in dim k do not depend on the anchor in the other dims)
+        // helper function for FreeCtrlPtCurve
+        T FreeSumHigherDims(
+                int                     dim,                // current dimension
+                const TensorProduct<T>& t,                  // tensor of free control points
+                const vector<KnotIdx>&  anchor,             // anchor of the control point column (current dim set by caller)
+                const VectorX<T>&       param)              // params of the curve in all dims (higher dims used)
+        {
+            T                   sum = 1.0;
+            vector<KnotIdx>     a = anchor;
+            vector<KnotIdx>     loc_knot_idxs;
+            vector<T>           loc_knots;
+            vector<T>           N;
+
+            for (auto k = dim + 1; k < dom_dim; k++)
+            {
+                int pk = mfa_data.p(k);
+                loc_knot_idxs.resize(pk + 2);
+                loc_knots.resize(pk + 2);
+                N.resize(pk + 1);
+                // local knot vector of control point j in dim k
+                auto local_knots_k = [&](int j)
+                {
+                    a[k] = mfa_data.tmesh.ctrl_pt_anchor_dim(k, t, j);
+                    mfa_data.tmesh.knot_intersections_dim(a, loc_knot_idxs, k);
+                    for (auto n = 0; n < loc_knot_idxs.size(); n++)
+                        loc_knots[n] = mfa_data.tmesh.all_knots[k][loc_knot_idxs[n]];
+                };
+
+                // local knot vectors are nondecreasing in j: binary search for the first j whose support end >= param
+                int lo = 0, hi = t.nctrl_pts(k);
+                while (lo < hi)
+                {
+                    int mid = (lo + hi) / 2;
+                    local_knots_k(mid);
+                    if (loc_knots.back() < param(k))
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+
+                T sum_k = 0.0;
+                for (auto j = lo; j < t.nctrl_pts(k); j++)
+                {
+                    local_knots_k(j);
+                    if (loc_knots.front() > param(k))
+                        break;
+                    sum_k += mfa_data.OneBasisFun(k, param(k), loc_knots.data(), N.data());
+                }
+                a[k] = anchor[k];
+                sum *= sum_k;
+            }
+            return sum;
+        }
+
+#endif
 
         // computes curve of free control points basis functions in one dimension
         // matrix Nfree of basis functions is m rows x n columns, where
@@ -1270,7 +1368,8 @@ namespace mfa
                 TensorIdx           t_idx,              // index of tensor of control points
                 const VectorXi&     start_ijk,          // multidim index of first input point for the curve, including constraints
                 size_t              npts,               // number of input points in current dim, including constraints
-                MatrixX<T>&         Nfree)              // (output) matrix of free control points basis functions
+                MatrixX<T>&         Nfree,              // (output) matrix of free control points basis functions
+                VectorX<T>*         free_sums = NULL)   // (optional output) sum of free basis functions in higher dims per column
         {
             auto&               t = mfa_data.tmesh.tensor_prods[t_idx];
             vector<KnotIdx>     anchor(dom_dim);                                       // control point anchor
@@ -1334,6 +1433,10 @@ namespace mfa
             for (auto i = dim; i < dom_dim; i++)
                 param(i) = input.params->param_grid[i][start_ijk(i)];
 
+#if defined(MFA_OVERLAYS) && defined(MFA_SEP_FREE_SUM)
+            VectorX<T> curve_param = param;                                         // actual params of the curve, before clamping below
+#endif
+
             // for the start of the curve, for higher than the current dim, find anchor
             // these dims are in the input point space
             // in the current dim, the anchor coordinate will be replaced below by the control point anchor
@@ -1367,6 +1470,11 @@ namespace mfa
                     anchor[i] = mfa_data.tmesh.FindSpan(i, param(i), t);
             }
 
+#if defined(MFA_OVERLAYS) && defined(MFA_SEP_FREE_SUM)
+            if (free_sums)
+                free_sums->resize(t.nctrl_pts(dim));
+#endif
+
             for (auto i = 0; i < t.nctrl_pts(dim); i++)                                                 // for all control points in current dim
             {
                 // anchor of control point in current dim
@@ -1392,6 +1500,14 @@ namespace mfa
 //                         fmt::print(stderr, "FreeCtrlPtCurve: Nfree({}, {}) = {} u {} start_ijk {} npts {} anchor [{}] local_knot_idxs [{}]\n",
 //                                 j, i, Nfree(j, i), u, start_ijk(dim), npts, fmt::join(anchor, ","), fmt::join(local_knot_idxs, ","));
                 }
+
+#if defined(MFA_OVERLAYS) && defined(MFA_SEP_FREE_SUM)
+                // sum of the free basis functions of this tensor in the higher dims at the curve's params, for column i
+                // (see MFA_SEP_FREE_SUM in mfa.hpp)
+                if (free_sums)
+                    (*free_sums)(i) = FreeSumHigherDims(dim, t, anchor, curve_param);
+#endif
+
             }       // control points
 
 #endif          // TBB or serial

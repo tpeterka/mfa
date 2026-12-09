@@ -39,6 +39,14 @@
 // comment out the following line to encode local with unified dims
 #define MFA_ENCODE_LOCAL_SEPARABLE
 
+// separable local solve (overlays): in the first-dim pass, the row-normalization denominator weights each free basis
+// function column by S_i, the sum of the tensor's free basis functions in the higher dims at the curve's params:
+// denom = sum_i N_i * S_i + sum Ncons; the unknowns become E_i = sum_j N_j * P_ij (not normalized), and the higher-dim
+// passes fit E with unnormalized free basis functions, so separable reproduces the unified solve
+// (without this, the first-dim pass assumes S_i = 1, which fails within ~1 span of an interior child edge in a higher
+// dim, where the ancestors supply part of the partition of unity)
+#define MFA_SEP_FREE_SUM
+
 // unified dims solve use dense solver
 // #define MFA_DENSE
 
@@ -72,7 +80,9 @@
 //   MFA_RESOLVE_BAND_WIDTH: parent band width in parent knots (default p)
 //   MFA_RESOLVE_CHILD_BAND: child band width in child knots (default p; 0 = parent band only)
 //   MFA_RESOLVE_LAMBDA:     lambda relative to mean diagonal of N^T N (default 1e-6)
-#define MFA_RESOLVE_PARENT_BAND
+// off by default: with MFA_SEP_FREE_SUM the separable child solve matches the unified solve, and the re-solve no longer
+// improves the max error on the adaptive test cases (it is worse on s3d2d-q3) while adding 5-50% to encode time
+// #define MFA_RESOLVE_PARENT_BAND
 
 // for debugging adaptive refinement: print refinement statistics and global error after each level
 // #define MFA_DEBUG_ADAPTIVE
