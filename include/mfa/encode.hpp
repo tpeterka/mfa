@@ -3889,13 +3889,16 @@ namespace mfa
                     AdjustEdgesAvoidError(new_tensors, err_limit, pad, edge_pad);
 #endif
                     CheckNewTensors(new_tensors, pad, edge_pad);
-                    fmt::print(stderr, "Level {} done, adding {} new tensor(s)\n", parent_level, new_tensors.size());
                     double add_tensors_time = MPI_Wtime();
+                    size_t ntensors_before  = tensor_prods.size();
 #ifdef MFA_RESOLVE_PARENT_BAND
                     size_t first_new = tensor_prods.size();
 #endif
                     bool add_success = AddNewTensors(new_tensors);
                     add_tensors_time = MPI_Wtime() - add_tensors_time;
+                    // candidates include those later merged into others or removed (marked with level < 0)
+                    fmt::print(stderr, "Level {} done, {} candidate tensor(s), {} new tensor(s) added\n",
+                            parent_level, new_tensors.size(), tensor_prods.size() - ntensors_before);
 //                     fmt::print(stderr, "Solving and adding new tensors time:   {:.3e} s.\n", add_tensors_time);
 #ifdef MFA_DEBUG_STAGES
                     report_snap("AddNewTensors");
@@ -4045,7 +4048,7 @@ namespace mfa
 
                 Refine(parent_level, iter + 1, err_limit, extents, pad, edge_pad, new_tensors);
 
-                UpdateExistingTensors(new_tensors);
+                int nupdated = UpdateExistingTensors(new_tensors);  // candidates matching existing tensors, refined in place
 
                 // check if number of control points exceeds input points in any dimension (in the case of a single tensor)
                 if (tensor_prods.size() == 1)
@@ -4078,10 +4081,17 @@ namespace mfa
                 else                                                // one iteration only is done
                 {
                     CheckNewTensors(new_tensors, pad, edge_pad);
-                    fmt::print(stderr, "Level {} done, adding {} new tensor(s)\n", parent_level, new_tensors.size());
                     double add_tensors_time = MPI_Wtime();
+                    size_t ntensors_before  = tensor_prods.size();
                     bool add_success = AddNewTensors(new_tensors, tightest_pad);
                     add_tensors_time = MPI_Wtime() - add_tensors_time;
+                    // candidates include those later merged into others, removed, or matching existing tensors (marked with level < 0)
+                    if (nupdated)
+                        fmt::print(stderr, "Level {} done, {} candidate tensor(s), {} existing tensor(s) updated, {} new tensor(s) added\n",
+                                parent_level, new_tensors.size(), nupdated, tensor_prods.size() - ntensors_before);
+                    else
+                        fmt::print(stderr, "Level {} done, {} candidate tensor(s), {} new tensor(s) added\n",
+                                parent_level, new_tensors.size(), tensor_prods.size() - ntensors_before);
                     fmt::print(stderr, "Solving and adding new tensors time:   {:.3e} s.\n", add_tensors_time);
                     if (add_success)
                         parent_level++;
@@ -6957,8 +6967,10 @@ namespace mfa
 #endif
 
         // updates and encodes existing tensors if they match any in a vector of new tensor products
-        void UpdateExistingTensors(vector<TensorProduct<T>>& new_tensors)
+        // returns number of existing tensors updated
+        int UpdateExistingTensors(vector<TensorProduct<T>>& new_tensors)
         {
+            int nupdated = 0;
             // typing shortcuts
             auto&   tmesh                   = mfa_data.tmesh;
             auto&   tensor_prods            = tmesh.tensor_prods;
@@ -7019,7 +7031,9 @@ namespace mfa
                 EncodeTensorLocalUnified(tensor_idx);
 #endif
                 t.level = -1;                       // remove this tensor from the new tensors
+                nupdated++;
             }
+            return nupdated;
         }
 
         // constraint control points and corresponding anchors for local solve for tmesh
