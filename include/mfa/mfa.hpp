@@ -47,6 +47,50 @@
 // dim, where the ancestors supply part of the partition of unity)
 #define MFA_SEP_FREE_SUM
 
+// separable local solve (overlays), performance: in the first-dim pass, build the constraint basis function matrix Ncons
+// (and the matching constraint control points) only for the constraint control points whose basis function support
+// overlaps the current curve in all dims, instead of all constraint control points of the tensor;
+// the omitted columns are identically zero, so the solution is unchanged (up to floating point summation order in Ncons * Pcons)
+#define MFA_SPARSE_CONS
+
+// separable local solve (overlays), performance (requires MFA_SPARSE_CONS): the constraint basis functions are tensor
+// products of 1-d basis functions, so tabulate the 1-d basis functions of all constraint control points at the tensor's
+// input points in each dim once per tensor, and form each entry of Ncons by multiplying table entries, instead of
+// evaluating dom_dim basis functions per entry for every curve; same values and multiplication order, so bitwise identical
+#define MFA_FACTOR_CONS
+
+// separable local solve (overlays), performance: reuse work across the curves of one tensor solve, only when the inputs are
+// identical, so results are bitwise identical:
+//  - a column of the free basis functions Nfree is reused when its local knot vector and the input point range are unchanged
+//  - the 1-d sums in each higher dim inside FreeSumHigherDims (MFA_SEP_FREE_SUM) are memoized by (dim, anchor, param)
+//  - the factorization of Nfree^T Nfree is reused when the (normalized) Nfree is exactly equal to the previous curve's
+#define MFA_CACHE_FREE
+
+// separable local solve (overlays), performance (requires MFA_CACHE_FREE): in FreeSumHigherDims, store the local knot
+// vectors of all control points of the tensor in a higher dim once per (anchor in the other dims, dim), instead of walking
+// the T-mesh for every new parameter value; same knot values and arithmetic, so bitwise identical
+#define MFA_CACHE_FREE_KNOTS
+
+// separable local solve (overlays), performance (requires MFA_CACHE_FREE): in FreeCtrlPtCurve, look up cached work once
+// per curve instead of once per column: the local knot vectors of all columns are stored per curve anchor (anchors in the
+// other dims), and the higher-dim free sums (MFA_SEP_FREE_SUM) of all columns are stored per (curve anchor, dim, param);
+// same knot values and arithmetic order, so bitwise identical (supersedes the per-column lookups of MFA_CACHE_FREE_KNOTS)
+#define MFA_CACHE_FREE_CURVE
+
+// separable local solve (overlays), performance (requires MFA_SPARSE_CONS): find the active constraint control points of
+// each dim-0 curve by lookup in a grid built once per tensor, instead of testing every constraint control point per curve;
+// a constraint control point is active for a box of curves, found by binary search of its support in the input params
+// of each higher dim; same active lists in the same order, so bitwise identical
+#define MFA_ACTIVE_CONS_GRID
+
+// adaptive overlays, performance: in AllErrorSpans, decode the input points of a knot span with per-span tables instead
+// of independently per point (VolPt_tmesh): the control point range of each tensor is computed once per point index in
+// each dim, control point ownership and local knots once per control point, and the 1-d basis functions once per
+// (control point, dim, point index); same control points, order, and arithmetic as VolPt_tmesh, so bitwise identical
+// spans with fewer than MFA_DECODE_BOX_MIN_PTS input points are decoded per point
+#define MFA_DECODE_BOX
+#define MFA_DECODE_BOX_MIN_PTS 32
+
 // unified dims solve use dense solver
 // #define MFA_DENSE
 

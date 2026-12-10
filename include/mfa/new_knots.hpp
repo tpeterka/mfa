@@ -386,6 +386,9 @@ namespace mfa
             VectorXi param_ijk(dom_dim);
 
             VolIterator dom_iter(input.ndom_pts());                       // iterator over input domain points
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX) && !defined(MFA_TBB)
+            typename Decoder<T>::TmeshBox box;                          // per-span decode tables (serial)
+#endif
 
             // bad spans that cannot be split in any dimension (already at input point resolution)
             // these errors are dropped from further refinement and are reported in a warning
@@ -545,6 +548,13 @@ namespace mfa
 #ifdef MFA_DEBUG_ADAPTIVE
                         dbg_nspans++;
 #endif
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX)
+                        // decode the points of the span with per-span basis tables (see MFA_DECODE_BOX in mfa.hpp)
+                        thread_local typename Decoder<T>::TmeshBox box;
+                        bool use_box = param_iter.tot_iters() >= MFA_DECODE_BOX_MIN_PTS;
+                        if (use_box)
+                            decoder.TmeshBoxSetup(box, input.params->param_grid, sub_starts, sub_npts);
+#endif
 
                         // iterate over input domain points
                         while (!param_iter.done())
@@ -556,7 +566,12 @@ namespace mfa
                                 param(j) = input.params->param_grid[j][param_ijk(j)];
 
                             // decode the point
-#if defined(MFA_TMESH) || defined(MFA_OVERLAYS)
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX)
+                            if (use_box)
+                                decoder.VolPt_tmesh_box(box, param_ijk, param, cpt);
+                            else
+                                decoder.VolPt_tmesh(param, cpt);
+#elif defined(MFA_TMESH) || defined(MFA_OVERLAYS)
                             decoder.VolPt_tmesh(param, cpt);
 #else
                             if (saved_basis)
@@ -705,6 +720,12 @@ namespace mfa
 #ifdef MFA_DEBUG_ADAPTIVE
                         dbg_nspans++;
 #endif
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX)
+                    // decode the points of the span with per-span basis tables (see MFA_DECODE_BOX in mfa.hpp)
+                    bool use_box = param_iter.tot_iters() >= MFA_DECODE_BOX_MIN_PTS;
+                    if (use_box)
+                        decoder.TmeshBoxSetup(box, input.params->param_grid, sub_starts, sub_npts);
+#endif
 
                     // iterate over input domain points
                     while (!param_iter.done())
@@ -716,7 +737,12 @@ namespace mfa
                             param(j) = input.params->param_grid[j][param_ijk(j)];
 
                         // decode the point
-#if defined(MFA_TMESH) || defined(MFA_OVERLAYS)
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX)
+                        if (use_box)
+                            decoder.VolPt_tmesh_box(box, param_ijk, param, cpt);
+                        else
+                            decoder.VolPt_tmesh(param, cpt);
+#elif defined(MFA_TMESH) || defined(MFA_OVERLAYS)
                         decoder.VolPt_tmesh(param, cpt);
 #else
                         if (saved_basis)

@@ -1583,81 +1583,355 @@ namespace mfa
 
             for (auto i = 0; i < dom_dim; i++)
             {
-                auto& kidx  = t.knot_idxs[i];                                       // knots of t (global indices, sorted)
-                int last    = kidx.size() - 1;
-                int off     = t.knot_mins[i] == 0 ? (p(i) + 1) / 2 : 0;             // skipped anchors at global min edge
-                int h_lo    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2;                 // support half-widths in knots of t
-                int h_hi    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2 + 1;
-
-                // reject if param is beyond the support of all control points of t
-                // outside t, the knot lines of tensor 0 (covers the domain) are always present, so supports of control
-                // points of t extend at most m knots of tensor 0 beyond the edges of t (m = h_hi + 1, conservative)
-                if (t.level > 0)
-                {
-                    int m       = p(i) / 2 + 2;
-                    auto& k0    = t0.knot_idxs[i];
-                    T lo_edge   = all_knots[i][kidx[0]];
-                    T hi_edge   = all_knots[i][kidx[last]];
-                    if (param(i) < lo_edge)
-                    {
-                        // first knot of tensor 0 >= lo_edge, then back m
-                        long j = std::lower_bound(k0.begin(), k0.end(), lo_edge,
-                                [&](KnotIdx a, T v) { return all_knots[i][a] < v; }) - k0.begin();
-                        j = std::max(0L, j - m);
-                        if (param(i) < all_knots[i][k0[j]])
-                            return false;
-                    }
-                    if (param(i) > hi_edge)
-                    {
-                        // last knot of tensor 0 <= hi_edge, then forward m
-                        long j = std::upper_bound(k0.begin(), k0.end(), hi_edge,
-                                [&](T v, KnotIdx a) { return v < all_knots[i][a]; }) - k0.begin() - 1;
-                        j = std::min((long)k0.size() - 1, j + m);
-                        if (param(i) > all_knots[i][k0[j]])
-                            return false;
-                    }
-                }
-
-                // window of anchors (local knot indices of t) whose support can contain param
-                int a_min, a_max;
-                if (param(i) < all_knots[i][kidx[0]])                               // below t: anchors near min edge
-                {
-                    a_min = 0;
-                    a_max = h_lo - 1;
-                }
-                else if (param(i) > all_knots[i][kidx[last]])                       // above t: anchors near max edge
-                {
-                    a_min = last - h_hi + 1;
-                    a_max = last;
-                }
-                else
-                {
-                    // span [kidx[c], kidx[c + 1]] containing param (binary search, clamped to t)
-                    int lo = 0, hi = last;
-                    while (hi - lo > 1)
-                    {
-                        int mid = (lo + hi) / 2;
-                        if (all_knots[i][kidx[mid]] <= param(i))
-                            lo = mid;
-                        else
-                            hi = mid;
-                    }
-                    int c = std::min(lo, last - 1);
-                    if (param(i) == all_knots[i][kidx[c]] && c > 0)                 // on a knot: include span to the left
-                        a_min = c - h_hi;
-                    else
-                        a_min = c - h_hi + 1;
-                    a_max = c + h_lo;
-                }
-
-                // anchors to control point indices, clamped to t
-                sub_starts(i)   = std::max(0, a_min - off);
-                sub_ends(i)     = std::min((int)t.nctrl_pts(i) - 1, a_max - off);
-                if (sub_starts(i) > sub_ends(i))
+                int start, end;
+                if (!TensorCtrlRangeDim(t, i, param(i), start, end))
                     return false;
+                sub_starts(i)   = start;
+                sub_ends(i)     = end;
             }
             return true;
         }
+
+        // one dimension of TensorCtrlRange: depends only on the param in dim i
+        // returns false if no control point of t can be nonzero at param in dim i
+        bool TensorCtrlRangeDim(
+                const TensorProduct<T>& t,
+                int                     i,                                          // dimension
+                T                       u,                                          // param in dim i
+                int&                    start,                                      // (output) first control point in dim i
+                int&                    end) const                                  // (output) last control point in dim i
+        {
+            auto& all_knots = mfa_data.tmesh.all_knots;
+            auto& p         = mfa_data.p;
+            auto& t0        = mfa_data.tmesh.tensor_prods[0];
+
+            auto& kidx  = t.knot_idxs[i];                                           // knots of t (global indices, sorted)
+            int last    = kidx.size() - 1;
+            int off     = t.knot_mins[i] == 0 ? (p(i) + 1) / 2 : 0;                 // skipped anchors at global min edge
+            int h_lo    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2;                     // support half-widths in knots of t
+            int h_hi    = p(i) % 2 ? (p(i) + 1) / 2 : p(i) / 2 + 1;
+
+            // reject if param is beyond the support of all control points of t
+            // outside t, the knot lines of tensor 0 (covers the domain) are always present, so supports of control
+            // points of t extend at most m knots of tensor 0 beyond the edges of t (m = h_hi + 1, conservative)
+            if (t.level > 0)
+            {
+                int m       = p(i) / 2 + 2;
+                auto& k0    = t0.knot_idxs[i];
+                T lo_edge   = all_knots[i][kidx[0]];
+                T hi_edge   = all_knots[i][kidx[last]];
+                if (u < lo_edge)
+                {
+                    // first knot of tensor 0 >= lo_edge, then back m
+                    long j = std::lower_bound(k0.begin(), k0.end(), lo_edge,
+                            [&](KnotIdx a, T v) { return all_knots[i][a] < v; }) - k0.begin();
+                    j = std::max(0L, j - m);
+                    if (u < all_knots[i][k0[j]])
+                        return false;
+                }
+                if (u > hi_edge)
+                {
+                    // last knot of tensor 0 <= hi_edge, then forward m
+                    long j = std::upper_bound(k0.begin(), k0.end(), hi_edge,
+                            [&](T v, KnotIdx a) { return v < all_knots[i][a]; }) - k0.begin() - 1;
+                    j = std::min((long)k0.size() - 1, j + m);
+                    if (u > all_knots[i][k0[j]])
+                        return false;
+                }
+            }
+
+            // window of anchors (local knot indices of t) whose support can contain param
+            int a_min, a_max;
+            if (u < all_knots[i][kidx[0]])                                          // below t: anchors near min edge
+            {
+                a_min = 0;
+                a_max = h_lo - 1;
+            }
+            else if (u > all_knots[i][kidx[last]])                                  // above t: anchors near max edge
+            {
+                a_min = last - h_hi + 1;
+                a_max = last;
+            }
+            else
+            {
+                // span [kidx[c], kidx[c + 1]] containing param (binary search, clamped to t)
+                int lo = 0, hi = last;
+                while (hi - lo > 1)
+                {
+                    int mid = (lo + hi) / 2;
+                    if (all_knots[i][kidx[mid]] <= u)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                int c = std::min(lo, last - 1);
+                if (u == all_knots[i][kidx[c]] && c > 0)                            // on a knot: include span to the left
+                    a_min = c - h_hi;
+                else
+                    a_min = c - h_hi + 1;
+                a_max = c + h_lo;
+            }
+
+            // anchors to control point indices, clamped to t
+            start   = std::max(0, a_min - off);
+            end     = std::min((int)t.nctrl_pts(i) - 1, a_max - off);
+            return start <= end;
+        }
+
+#ifdef MFA_DECODE_BOX
+
+        // state for decoding all input points in a box of input point indices (see MFA_DECODE_BOX in mfa.hpp)
+        // per-dim control point ranges, control point ownership and local knots, and 1-d basis function values are
+        // computed once per box (basis values lazily) instead of once per point
+        // one instance per thread
+        struct TmeshBox
+        {
+            bool                    usable = false;
+            VectorXi                starts;         // first input point index of the box in each dim
+            VectorXi                npts;           // number of input points of the box in each dim
+            vector<int>             pofst;          // offset of dim i in per-point-index arrays
+            int                     npsum = 0;      // sum of npts
+            int                     kstride = 0;    // number of local knot values per control point
+
+            // per tensor, per dim, per point index: control point range (rvalid = 0 means no control point)
+            vector<char>            rvalid;         // [k * npsum + pofst[i] + pi]
+            vector<int>             rstart, rend;
+
+            // per tensor: box of control points touched by any point of the box, and offset of its first slot
+            vector<VectorXi>        bmin, bsize;
+            vector<size_t>          sofst;
+
+            // per slot (control point in a tensor box)
+            vector<unsigned char>   sstate;         // 0: not yet computed, 1: owned, 2: not owned
+            vector<T>               sknots;         // local knot values [slot * kstride + koff[i] + n]
+            vector<T>               tab;            // basis values [slot * npsum + pofst[i] + pi]
+            vector<char>            tset;           // whether tab entry is computed
+
+            // scratch
+            vector<KnotIdx>         anchor;
+            vector<vector<KnotIdx>> local_knot_idxs;
+            vector<T>               N;
+            VectorXi                ijk;
+        };
+
+        // sets up box decoding for the input points [starts, starts + npts) with parameters param_grid
+        // falls back to VolPt_tmesh (usable = false) if the decode cache is not valid or the box is too large
+        void TmeshBoxSetup(
+                TmeshBox&                   b,
+                const vector<vector<T>>&    param_grid,
+                const VectorXi&             starts,
+                const VectorXi&             npts) const
+        {
+            auto& tmesh     = mfa_data.tmesh;
+            auto& p         = mfa_data.p;
+            size_t ntensors = tmesh.tensor_prods.size();
+
+            b.usable = false;
+            if (!ValidTmeshCache())
+                return;
+
+            b.starts    = starts;
+            b.npts      = npts;
+            b.pofst.resize(dom_dim);
+            b.npsum     = 0;
+            b.kstride   = 0;
+            int pmax    = 0;
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                b.pofst[i]  =  b.npsum;
+                b.npsum     += npts(i);
+                b.kstride   += p(i) + 2;
+                pmax        =  std::max(pmax, (int)p(i));
+            }
+            b.N.resize(pmax + 1);
+            b.anchor.resize(dom_dim);
+            b.ijk.resize(dom_dim);
+
+            b.rvalid.resize(ntensors * b.npsum);
+            b.rstart.resize(ntensors * b.npsum);
+            b.rend.resize(ntensors * b.npsum);
+            b.bmin.resize(ntensors);
+            b.bsize.resize(ntensors);
+            b.sofst.resize(ntensors + 1);
+            b.sofst[0] = 0;
+
+            for (auto k = 0; k < ntensors; k++)
+            {
+                const TensorProduct<T>& t = tmesh.tensor_prods[k];
+                b.bmin[k].resize(dom_dim);
+                b.bsize[k].resize(dom_dim);
+                size_t nslots = 1;
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    int lo = std::numeric_limits<int>::max(), hi = -1;
+                    for (auto pi = 0; pi < npts(i); pi++)
+                    {
+                        size_t r = k * b.npsum + b.pofst[i] + pi;
+                        int s, e;
+                        b.rvalid[r] = TensorCtrlRangeDim(t, i, param_grid[i][starts(i) + pi], s, e);
+                        b.rstart[r] = s;
+                        b.rend[r]   = e;
+                        if (b.rvalid[r])
+                        {
+                            lo = std::min(lo, s);
+                            hi = std::max(hi, e);
+                        }
+                    }
+                    nslots *= hi < lo ? 0 : hi - lo + 1;
+                    b.bmin[k](i)    = hi < lo ? 0 : lo;
+                    b.bsize[k](i)   = hi < lo ? 0 : hi - lo + 1;
+                }
+                b.sofst[k + 1] = b.sofst[k] + nslots;
+            }
+
+            size_t nslots = b.sofst[ntensors];
+            if (nslots * b.npsum > (1 << 21))                                       // box too large: decode per point
+                return;
+
+            b.sstate.assign(nslots, 0);
+            b.sknots.resize(nslots * b.kstride);
+            b.tab.resize(nslots * b.npsum);
+            b.tset.assign(nslots * b.npsum, 0);
+            b.usable = true;
+        }
+
+        // same result as VolPt_tmesh(param, out_pt) for the input point param_ijk in the box set up by TmeshBoxSetup,
+        // where param = param_grid[i][param_ijk(i)] (same control points, same order, same arithmetic)
+        void VolPt_tmesh_box(
+                TmeshBox&               b,
+                const VectorXi&         param_ijk,                                  // input point index
+                const VectorX<T>&       param,                                      // parameters of the input point
+                VectorX<T>&             out_pt)                                     // (output) point, allocated by caller
+        {
+            if (!b.usable)
+            {
+                VolPt_tmesh(param, out_pt);
+                return;
+            }
+
+            auto& tmesh     = mfa_data.tmesh;
+            auto& all_knots = tmesh.all_knots;
+            auto& p         = mfa_data.p;
+            TmeshDecodeCache* tc = tmesh_cache.get();                               // validated in TmeshBoxSetup
+
+            out_pt = VectorX<T>::Zero(out_pt.size());
+            T B_sum = 0.0;
+
+            for (auto k = 0; k < tmesh.tensor_prods.size(); k++)                    // for all tensor products
+            {
+                const TensorProduct<T>& t = tmesh.tensor_prods[k];
+
+                // range of control points (same as TensorCtrlRange)
+                bool valid = true;
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    if (!b.rvalid[k * b.npsum + b.pofst[i] + param_ijk(i) - b.starts(i)])
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid)
+                    continue;
+
+                VectorXi& ijk = b.ijk;
+                for (auto i = 0; i < dom_dim; i++)
+                    ijk(i) = b.rstart[k * b.npsum + b.pofst[i] + param_ijk(i) - b.starts(i)];
+
+                // iterate over the range, dim 0 fastest (same order as TmeshCtrlPts)
+                while (true)
+                {
+                    size_t idx      = 0;
+                    size_t stride   = 1;
+                    size_t slot     = 0;
+                    size_t sstride  = 1;
+                    for (auto i = 0; i < dom_dim; i++)
+                    {
+                        idx     += ijk(i) * stride;
+                        stride  *= t.nctrl_pts(i);
+                        slot    += (ijk(i) - b.bmin[k](i)) * sstride;
+                        sstride *= b.bsize[k](i);
+                    }
+                    slot += b.sofst[k];
+
+                    // ownership and local knots, computed once per box (same values as TmeshCtrlPts)
+                    if (b.sstate[slot] == 0)
+                    {
+                        T*                          knots   = &b.sknots[slot * b.kstride];
+                        size_t                      j       = tc->t_ofst[k] + idx;
+                        std::atomic<unsigned char>& state   = tc->state[j];
+                        unsigned char               st      = state.load(std::memory_order_acquire);
+                        bool                        owned;
+                        if (st >= 2)                                                // cached
+                        {
+                            owned = (st == 2);
+                            if (owned)
+                                std::copy(&tc->knots[j * b.kstride], &tc->knots[(j + 1) * b.kstride], knots);
+                        }
+                        else
+                        {
+                            tmesh.ctrl_pt_anchor(t, ijk, b.anchor);
+                            owned = OwnsAnchor(k, b.anchor);
+                            if (owned)
+                            {
+                                tmesh.knot_intersections(b.anchor, b.local_knot_idxs);
+                                for (auto i = 0, ofst = 0; i < dom_dim; ofst += p(i) + 2, i++)
+                                    for (auto n = 0; n < p(i) + 2; n++)
+                                        knots[ofst + n] = all_knots[i][b.local_knot_idxs[i][n]];
+                            }
+                            unsigned char expected = 0;                             // fill the shared cache entry too
+                            if (st == 0 && state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+                            {
+                                if (owned)
+                                    std::copy(knots, knots + b.kstride, &tc->knots[j * b.kstride]);
+                                state.store(owned ? 2 : 3, std::memory_order_release);
+                            }
+                        }
+                        b.sstate[slot] = owned ? 1 : 2;
+                    }
+
+                    if (b.sstate[slot] == 1)
+                    {
+                        // product of basis functions in each dimension
+                        T B = 1.0;
+                        for (auto i = 0, ofst = 0; i < dom_dim; ofst += p(i) + 2, i++)
+                        {
+                            size_t e = slot * b.npsum + b.pofst[i] + param_ijk(i) - b.starts(i);
+                            if (!b.tset[e])
+                            {
+                                b.tab[e]    = mfa_data.OneBasisFun(i, param(i), &b.sknots[slot * b.kstride + ofst], b.N.data());
+                                b.tset[e]   = 1;
+                            }
+                            B *= b.tab[e];
+                        }
+                        out_pt += B * t.ctrl_pts.row(idx) * t.weights(idx);
+                        B_sum  += B * t.weights(idx);
+                    }
+
+                    // next control point in the range
+                    int i = 0;
+                    for (; i < dom_dim; i++)
+                    {
+                        if (ijk(i) < b.rend[k * b.npsum + b.pofst[i] + param_ijk(i) - b.starts(i)])
+                        {
+                            ijk(i)++;
+                            break;
+                        }
+                        ijk(i) = b.rstart[k * b.npsum + b.pofst[i] + param_ijk(i) - b.starts(i)];
+                    }
+                    if (i == dom_dim)
+                        break;
+                }       // control points in the tensor
+            }       // tensors
+
+            // divide by sum of weighted basis functions to make a partition of unity
+            if (B_sum > 0.0)
+                out_pt /= B_sum;
+            else
+                fmt::print(stderr, "WARNING: VolPt_tmesh(): B_sum = 0 when decoding param: [{}]\n", fmt::join(param, " "));
+        }
+
+#endif  // MFA_DECODE_BOX
 
 #if defined(MFA_RESOLVE_PARENT_BAND) || defined(MFA_DEBUG_STAGES)
 

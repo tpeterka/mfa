@@ -58,6 +58,69 @@ namespace mfa
         const PointSet<T>&  input;                          // input points
         size_t              max_num_curves;                 // max num. curves per dimension to check in curve version
 
+#if defined(MFA_OVERLAYS) && defined(MFA_CACHE_FREE)
+
+        // work reused across the curves of one dimension of one separable local tensor solve
+        // entries are reused only when their inputs are identical (see MFA_CACHE_FREE in mfa.hpp)
+        struct FreeCurveCache
+        {
+            // columns of the free basis functions (before normalization)
+            size_t                                      start = 0;      // first input point index of the cached columns
+            MatrixX<T>                                  Ncols;          // cached columns
+            vector<vector<KnotIdx>>                     col_knot_idxs;  // local knot indices of each cached column
+            vector<bool>                                col_valid;      // whether each cached column is valid
+
+            // 1-d sums of the free basis functions in a higher dim k, key: (k, anchor with anchor[k] = 0, param(k))
+            std::map<std::pair<vector<KnotIdx>, T>, T>  sum_memo;
+
+            // local knot vectors of all control points in dim k, key: (anchor with anchor[k] = 0, k), (MFA_CACHE_FREE_KNOTS)
+            // value: nctrl_pts(k) consecutive local knot vectors of p(k) + 2 knots each
+            std::map<vector<KnotIdx>, vector<T>>        knots_memo;
+
+            // MFA_CACHE_FREE_CURVE: local knot vectors of all control points in the current dim, for the curve's anchors in
+            // the other dims, key: (anchor with anchor[dim] = 0)
+            // value: nctrl_pts(dim) consecutive local knot index vectors and knot value vectors of p(dim) + 2 knots each
+            std::map<vector<KnotIdx>, std::pair<vector<KnotIdx>, vector<T>>>    col_knots_memo;
+
+            // MFA_CACHE_FREE_CURVE: 1-d sums in a higher dim k of the free basis functions for all columns of a curve,
+            // key: (anchor with anchor[dim] = anchor[k] = 0, k appended), param(k)), value: nctrl_pts(dim) sums
+            std::map<std::pair<vector<KnotIdx>, T>, vector<T>>                  curve_sum_memo;
+
+            // MFA_CACHE_FREE_CURVE: local knot vectors in a higher dim k of all control points of the tensor in dim k,
+            // for every column in the current dim, key: (anchor with anchor[dim] = anchor[k] = 0, k appended)
+            // value: for column i, control point j, knot n: entry (i * nctrl_pts(k) + j) * (p(k) + 2) + n
+            std::map<vector<KnotIdx>, vector<T>>                                cross_knots_memo;
+
+            // MFA_CACHE_FREE_CURVE: anchors of the control points in the current dim (depend only on the tensor and dim)
+            vector<KnotIdx>                                                     col_anchors;
+
+            // factorization of Nfree^T Nfree
+            bool                                        ldlt_valid = false;
+            MatrixX<T>                                  N_last;         // Nfree of the cached factorization
+            Eigen::LDLT<MatrixX<T>>                     ldlt;
+
+            void reset()
+            {
+                start       = 0;
+                Ncols.resize(0, 0);
+                col_knot_idxs.clear();
+                col_valid.clear();
+                sum_memo.clear();
+                knots_memo.clear();
+                col_knots_memo.clear();
+                curve_sum_memo.clear();
+                cross_knots_memo.clear();
+                col_anchors.clear();
+                ldlt_valid  = false;
+                N_last.resize(0, 0);
+            }
+        };
+
+        FreeCurveCache      free_cache;                     // cache for the current separable local solve
+        FreeCurveCache*     cur_free_cache = NULL;          // set only while EncodeTensorLocalSeparable (overlays) is running
+
+#endif
+
     public:
 
         Encoder(MFA_Data<T>&        mfa_data_,              // MFA data model
@@ -1290,6 +1353,21 @@ namespace mfa
 
             // solve
             t0 = MPI_Wtime();
+#if defined(MFA_OVERLAYS) && defined(MFA_CACHE_FREE)
+            // reuse the factorization if Nfree is exactly the same as for the previous curve (see MFA_CACHE_FREE in mfa.hpp)
+            if (cur_free_cache)
+            {
+                FreeCurveCache& fc = *cur_free_cache;
+                if (!(fc.ldlt_valid && fc.N_last.rows() == Nfree.rows() && fc.N_last.cols() == Nfree.cols() && fc.N_last == Nfree))
+                {
+                    fc.ldlt.compute(Nfree.transpose() * Nfree);
+                    fc.N_last       = Nfree;
+                    fc.ldlt_valid   = true;
+                }
+                P = fc.ldlt.solve(Nfree.transpose() * R);
+            }
+            else
+#endif
             P = (Nfree.transpose() * Nfree).ldlt().solve(Nfree.transpose() * R);
             solve_time += (MPI_Wtime() - t0);
         }
@@ -1315,6 +1393,75 @@ namespace mfa
 
             for (auto k = dim + 1; k < dom_dim; k++)
             {
+#ifdef MFA_CACHE_FREE
+                // memoized 1-d sum, key: anchor in the other dims (anchor[k] does not matter, set to 0), dim k appended,
+                // param in dim k (see MFA_CACHE_FREE in mfa.hpp)
+                std::pair<vector<KnotIdx>, T> key;
+                if (cur_free_cache)
+                {
+                    key.first       = anchor;
+                    key.first[k]    = 0;
+                    key.first.push_back(k);
+                    key.second      = param(k);
+                    auto it = cur_free_cache->sum_memo.find(key);
+                    if (it != cur_free_cache->sum_memo.end())
+                    {
+                        sum *= it->second;
+                        continue;
+                    }
+
+#ifdef MFA_CACHE_FREE_KNOTS
+                    // local knot vectors of all control points of t in dim k for this anchor key, computed once per key
+                    // the sum below is the same computation as the uncached version, on the same knot values
+                    // (see MFA_CACHE_FREE_KNOTS in mfa.hpp)
+                    auto kit = cur_free_cache->knots_memo.find(key.first);
+                    if (kit == cur_free_cache->knots_memo.end())
+                    {
+                        int pk      = mfa_data.p(k);
+                        int nk      = pk + 2;
+                        int nctrl   = t.nctrl_pts(k);
+                        vector<T> all_loc_knots(nctrl * nk);
+                        loc_knot_idxs.resize(nk);
+                        for (auto j = 0; j < nctrl; j++)
+                        {
+                            a[k] = mfa_data.tmesh.ctrl_pt_anchor_dim(k, t, j);
+                            mfa_data.tmesh.knot_intersections_dim(a, loc_knot_idxs, k);
+                            for (auto n = 0; n < nk; n++)
+                                all_loc_knots[j * nk + n] = mfa_data.tmesh.all_knots[k][loc_knot_idxs[n]];
+                        }
+                        a[k] = anchor[k];
+                        kit = cur_free_cache->knots_memo.emplace(key.first, std::move(all_loc_knots)).first;
+                    }
+                    const vector<T>& all_loc_knots = kit->second;
+                    int nk      = mfa_data.p(k) + 2;
+                    int nctrl   = t.nctrl_pts(k);
+                    N.resize(nk - 1);
+
+                    // local knot vectors are nondecreasing in j: binary search for the first j whose support end >= param
+                    int lo = 0, hi = nctrl;
+                    while (lo < hi)
+                    {
+                        int mid = (lo + hi) / 2;
+                        if (all_loc_knots[mid * nk + nk - 1] < param(k))
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+
+                    T sum_k = 0.0;
+                    for (auto j = lo; j < nctrl; j++)
+                    {
+                        const T* lk = &all_loc_knots[j * nk];
+                        if (lk[0] > param(k))
+                            break;
+                        sum_k += mfa_data.OneBasisFun(k, param(k), lk, N.data());
+                    }
+                    cur_free_cache->sum_memo[key] = sum_k;
+                    sum *= sum_k;
+                    continue;
+#endif
+                }
+#endif
                 int pk = mfa_data.p(k);
                 loc_knot_idxs.resize(pk + 2);
                 loc_knots.resize(pk + 2);
@@ -1349,6 +1496,10 @@ namespace mfa
                     sum_k += mfa_data.OneBasisFun(k, param(k), loc_knots.data(), N.data());
                 }
                 a[k] = anchor[k];
+#ifdef MFA_CACHE_FREE
+                if (cur_free_cache)
+                    cur_free_cache->sum_memo[key] = sum_k;
+#endif
                 sum *= sum_k;
             }
             return sum;
@@ -1475,6 +1626,163 @@ namespace mfa
                 free_sums->resize(t.nctrl_pts(dim));
 #endif
 
+#if defined(MFA_OVERLAYS) && defined(MFA_CACHE_FREE)
+            // column cache is valid only for the same input point range in the current dim
+            FreeCurveCache* fc = cur_free_cache;
+            if (fc && (fc->start != start_ijk(dim) || fc->Ncols.rows() != npts || fc->Ncols.cols() != t.nctrl_pts(dim)))
+            {
+                fc->start = start_ijk(dim);
+                fc->Ncols.resize(npts, t.nctrl_pts(dim));
+                fc->col_knot_idxs.assign(t.nctrl_pts(dim), vector<KnotIdx>());
+                fc->col_valid.assign(t.nctrl_pts(dim), false);
+            }
+
+#ifdef MFA_CACHE_FREE_CURVE
+            // per-curve version of the loop below, same values and arithmetic order (see MFA_CACHE_FREE_CURVE in mfa.hpp)
+            if (fc)
+            {
+                int nctrl   = t.nctrl_pts(dim);
+                int nkd     = mfa_data.p(dim) + 2;
+
+                // anchors of the control points in the current dim
+                if (fc->col_anchors.size() != nctrl)
+                {
+                    fc->col_anchors.resize(nctrl);
+                    for (auto i = 0; i < nctrl; i++)
+                        fc->col_anchors[i] = mfa_data.tmesh.ctrl_pt_anchor_dim(dim, t, i);
+                }
+
+                // local knot vectors of all columns, for the curve's anchors in the other dims
+                vector<KnotIdx> ckey = anchor;
+                ckey[dim] = 0;
+                auto cit = fc->col_knots_memo.find(ckey);
+                if (cit == fc->col_knots_memo.end())
+                {
+                    std::pair<vector<KnotIdx>, vector<T>> v;
+                    v.first.resize(nctrl * nkd);
+                    v.second.resize(nctrl * nkd);
+                    for (auto i = 0; i < nctrl; i++)
+                    {
+                        anchor[dim] = fc->col_anchors[i];
+                        mfa_data.tmesh.knot_intersections_dim(anchor, local_knot_idxs, dim);
+                        for (auto n = 0; n < nkd; n++)
+                        {
+                            v.first[i * nkd + n]    = local_knot_idxs[n];
+                            v.second[i * nkd + n]   = mfa_data.tmesh.all_knots[dim][local_knot_idxs[n]];
+                        }
+                    }
+                    cit = fc->col_knots_memo.emplace(ckey, std::move(v)).first;
+                }
+                const vector<KnotIdx>&  col_idxs    = cit->second.first;
+                const vector<T>&        col_knots   = cit->second.second;
+
+                // columns of Nfree, reused if the local knot vector and input points are the same as cached
+                vector<T> Nscratch(nkd - 1);
+                for (auto i = 0; i < nctrl; i++)
+                {
+                    const KnotIdx* idxs = &col_idxs[i * nkd];
+                    if (fc->col_valid[i] && std::equal(idxs, idxs + nkd, fc->col_knot_idxs[i].begin()))
+                        Nfree.col(i) = fc->Ncols.col(i);
+                    else
+                    {
+                        for (auto j = 0; j < npts; j++)
+                        {
+                            T u = input.params->param_grid[dim][start_ijk(dim) + j];
+                            Nfree(j, i) = mfa_data.OneBasisFun(dim, u, &col_knots[i * nkd], Nscratch.data());
+                        }
+                        fc->Ncols.col(i) = Nfree.col(i);
+                        fc->col_knot_idxs[i].assign(idxs, idxs + nkd);
+                        fc->col_valid[i] = true;
+                    }
+                }
+
+#ifdef MFA_SEP_FREE_SUM
+                // sums of the free basis functions in the higher dims, product over higher dims k of the 1-d sums
+                // in dim k, for all columns at once (same as FreeSumHigherDims for each column)
+                if (free_sums)
+                {
+                    free_sums->setOnes();
+                    for (auto k = dim + 1; k < dom_dim; k++)
+                    {
+                        std::pair<vector<KnotIdx>, T> skey;
+                        skey.first      = anchor;
+                        skey.first[dim] = 0;
+                        skey.first[k]   = 0;
+                        skey.first.push_back(k);
+                        skey.second     = curve_param(k);
+
+                        auto sit = fc->curve_sum_memo.find(skey);
+                        if (sit == fc->curve_sum_memo.end())
+                        {
+                            int nk      = mfa_data.p(k) + 2;
+                            int nctrl_k = t.nctrl_pts(k);
+
+                            // local knot vectors in dim k of all control points in dim k, for every column
+                            auto xit = fc->cross_knots_memo.find(skey.first);
+                            if (xit == fc->cross_knots_memo.end())
+                            {
+                                vector<T>       xk(nctrl * nctrl_k * nk);
+                                vector<KnotIdx> a = anchor;
+                                vector<KnotIdx> idxs(nk);
+                                for (auto i = 0; i < nctrl; i++)
+                                {
+                                    a[dim] = fc->col_anchors[i];
+                                    for (auto j = 0; j < nctrl_k; j++)
+                                    {
+                                        a[k] = mfa_data.tmesh.ctrl_pt_anchor_dim(k, t, j);
+                                        mfa_data.tmesh.knot_intersections_dim(a, idxs, k);
+                                        for (auto n = 0; n < nk; n++)
+                                            xk[(i * nctrl_k + j) * nk + n] = mfa_data.tmesh.all_knots[k][idxs[n]];
+                                    }
+                                }
+                                xit = fc->cross_knots_memo.emplace(skey.first, std::move(xk)).first;
+                            }
+                            const vector<T>& xk = xit->second;
+
+                            T           u = curve_param(k);
+                            vector<T>   sums(nctrl);
+                            vector<T>   N(nk - 1);
+                            for (auto i = 0; i < nctrl; i++)
+                            {
+                                const T* ki = &xk[i * nctrl_k * nk];
+
+                                // local knot vectors are nondecreasing in j: binary search for the first j whose support end >= u
+                                int lo = 0, hi = nctrl_k;
+                                while (lo < hi)
+                                {
+                                    int mid = (lo + hi) / 2;
+                                    if (ki[mid * nk + nk - 1] < u)
+                                        lo = mid + 1;
+                                    else
+                                        hi = mid;
+                                }
+
+                                T sum_k = 0.0;
+                                for (auto j = lo; j < nctrl_k; j++)
+                                {
+                                    const T* lk = &ki[j * nk];
+                                    if (lk[0] > u)
+                                        break;
+                                    sum_k += mfa_data.OneBasisFun(k, u, lk, N.data());
+                                }
+                                sums[i] = sum_k;
+                            }
+                            sit = fc->curve_sum_memo.emplace(skey, std::move(sums)).first;
+                        }
+
+                        const vector<T>& sums = sit->second;
+                        for (auto i = 0; i < nctrl; i++)
+                            (*free_sums)(i) *= sums[i];
+                    }
+                }
+#endif
+
+                return;
+            }
+#endif  // MFA_CACHE_FREE_CURVE
+
+#endif
+
             for (auto i = 0; i < t.nctrl_pts(dim); i++)                                                 // for all control points in current dim
             {
                 // anchor of control point in current dim
@@ -1489,6 +1797,27 @@ namespace mfa
                 for (auto n = 0; n < local_knot_idxs.size(); n++)                                       // local knots in only current dim
                     local_knots[n] = mfa_data.tmesh.all_knots[dim][local_knot_idxs[n]];
 
+#if defined(MFA_OVERLAYS) && defined(MFA_CACHE_FREE)
+                // reuse the column if the local knot vector and input points are the same as cached
+                // (see MFA_CACHE_FREE in mfa.hpp)
+                if (fc)
+                {
+                    if (fc->col_valid[i] && fc->col_knot_idxs[i] == local_knot_idxs)
+                        Nfree.col(i) = fc->Ncols.col(i);
+                    else
+                    {
+                        for (auto j = 0; j < npts; j++)
+                        {
+                            T u = input.params->param_grid[dim][start_ijk(dim) + j];
+                            Nfree(j, i) = mfa_data.OneBasisFun(dim, u, local_knots);
+                        }
+                        fc->Ncols.col(i)        = Nfree.col(i);
+                        fc->col_knot_idxs[i]    = local_knot_idxs;
+                        fc->col_valid[i]        = true;
+                    }
+                }
+                else
+#endif
                 for (auto j = 0; j < npts; j++)                                                         // for all input points (for this tensor) in current dim
                 {
                     T u = input.params->param_grid[dim][start_ijk(dim) + j];                            // parameter of current input point
@@ -2132,6 +2461,300 @@ namespace mfa
             }
         }
 
+#ifdef MFA_SPARSE_CONS
+
+#ifdef MFA_FACTOR_CONS
+
+        // 1-d basis functions of all constraint control points at all input points of the tensor, in each dim
+        // tables[k](i, c) = basis function of constraint control point c in dim k at input point index dom_starts(k) + i
+        // computed once per tensor and reused for all curves (see MFA_FACTOR_CONS in mfa.hpp)
+        // helper function for EncodeTensorLocalSeparable
+        void ConsBasisTables(const VectorXi&                  ndom_pts,       // number of input points of the tensor in each dim
+                             const VectorXi&                  dom_starts,     // starting offsets of input points of the tensor in each dim
+                             const vector<vector<vector<T>>>& cons_knots,     // local knots of constraint control points, from ConsLocalKnots
+                             vector<MatrixX<T>>&              tables)         // (output) 1-d basis functions in each dim
+        {
+            tables.resize(dom_dim);
+            for (auto k = 0; k < dom_dim; k++)
+                tables[k].resize(ndom_pts(k), cons_knots.size());
+
+#ifdef MFA_TBB
+            parallel_for (blocked_range<size_t>(0, cons_knots.size()), [&] (blocked_range<size_t>& r)
+            {
+                vector<T> scratch(mfa_data.p.maxCoeff() + 1);
+                for (auto c = r.begin(); c < r.end(); c++)
+#else
+                vector<T> scratch(mfa_data.p.maxCoeff() + 1);
+                for (auto c = 0; c < cons_knots.size(); c++)
+#endif
+                {
+                    for (auto k = 0; k < dom_dim; k++)
+                    {
+                        const vector<T>& U = cons_knots[c][k];
+                        for (auto i = 0; i < ndom_pts(k); i++)
+                        {
+                            T u = input.params->param_grid[k][dom_starts(k) + i];
+                            tables[k](i, c) = mfa_data.OneBasisFun(k, u, U.data(), scratch.data());
+                        }
+                    }
+                }
+#ifdef MFA_TBB
+            });
+#endif
+        }
+
+#endif  // MFA_FACTOR_CONS
+
+        // indices of the constraint control points whose basis function support overlaps the parameter range
+        // of the given input points in all dims (the remaining constraint columns of Ncons are identically zero)
+        // helper function for EncodeTensorLocalSeparable (see MFA_SPARSE_CONS in mfa.hpp)
+        void ActiveConsCols(const VectorXi&                  ndom_pts,       // number of relevant input points in each dim
+                            const VectorXi&                  dom_starts,     // starting offsets of relevant input points in each dim
+                            const vector<vector<vector<T>>>& cons_knots,     // local knots of constraint control points, from ConsLocalKnots
+                            vector<int>&                     active)         // (output) indices of active constraint control points
+        {
+            active.clear();
+            for (auto i = 0; i < cons_knots.size(); i++)
+            {
+                bool skip = false;
+                for (auto k = 0; k < dom_dim; k++)
+                {
+                    T start_param   = input.params->param_grid[k][dom_starts(k)];
+                    T end_param     = input.params->param_grid[k][dom_starts(k) + ndom_pts(k) - 1];
+                    if (cons_knots[i][k].back() < start_param || cons_knots[i][k].front() > end_param)
+                    {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (!skip)
+                    active.push_back(i);
+            }
+        }
+
+#ifdef MFA_ACTIVE_CONS_GRID
+
+        // active constraint control points of all dim-0 curves of a tensor, precomputed once per tensor
+        // a dim-0 curve covers the fixed input point range [start0, start0 + npts0) in dim 0 and a single input point in
+        // each higher dim, so the curves for which a constraint control point is active form a box of input point indices
+        // cell lists are in ascending constraint order, identical to ActiveConsCols (see MFA_ACTIVE_CONS_GRID in mfa.hpp)
+        struct ActiveConsGrid
+        {
+            bool                valid = false;
+            int                 start0, npts0;      // dim-0 input point range of the curves
+            VectorXi            starts, sizes;      // input point range of the grid in each dim (dim 0 unused)
+            vector<size_t>      offsets;            // CSR offsets into cols for each cell
+            vector<int>         cols;               // active constraint control points of all cells
+
+            // index of the cell of a curve, or -1 if the curve is not covered by the grid
+            long cell(const VectorXi& ncurve_pts, const VectorXi& start_ijk) const
+            {
+                if (!valid || start_ijk(0) != start0 || ncurve_pts(0) != npts0)
+                    return -1;
+                long idx = 0;
+                for (int k = starts.size() - 1; k >= 1; k--)
+                {
+                    if (ncurve_pts(k) != 1 || start_ijk(k) < starts(k) || start_ijk(k) >= starts(k) + sizes(k))
+                        return -1;
+                    idx = idx * sizes(k) + (start_ijk(k) - starts(k));
+                }
+                return idx;
+            }
+        };
+
+        // builds the active constraint grid for the dim-0 curves of a tensor
+        // helper function for EncodeTensorLocalSeparable
+        void BuildActiveConsGrid(const VectorXi&                  ncurve_pts,     // number of input points of a curve in each dim
+                                 const VectorXi&                  start_ijk,      // starting input point of a curve (dim-0 entry used)
+                                 const VectorXi&                  ndom_pts,       // number of input points of the tensor in each dim
+                                 const VectorXi&                  dom_starts,     // starting offsets of input points of the tensor in each dim
+                                 const vector<vector<vector<T>>>& cons_knots,     // local knots of constraint control points, from ConsLocalKnots
+                                 ActiveConsGrid&                  grid)           // (output) grid
+        {
+            grid.valid  = true;
+            grid.start0 = start_ijk(0);
+            grid.npts0  = ncurve_pts(0);
+            grid.starts = dom_starts;
+            grid.sizes  = ndom_pts;
+
+            size_t ncells = 1;
+            for (auto k = 1; k < dom_dim; k++)
+                ncells *= ndom_pts(k);
+
+            // index box of each constraint control point in the higher dims (empty if inactive for all curves)
+            // same test as ActiveConsCols: active iff front <= param and back >= param in every higher dim,
+            // and the support overlaps [start param, end param] of the curve in dim 0
+            const vector<T>& p0 = input.params->param_grid[0];
+            T start_param0      = p0[grid.start0];
+            T end_param0        = p0[grid.start0 + grid.npts0 - 1];
+            size_t ncons        = cons_knots.size();
+            vector<int> lo(ncons * dom_dim), hi(ncons * dom_dim);
+            vector<bool> any(ncons, false);
+            for (auto c = 0; c < ncons; c++)
+            {
+                if (cons_knots[c][0].back() < start_param0 || cons_knots[c][0].front() > end_param0)
+                    continue;
+                bool empty = false;
+                for (auto k = 1; k < dom_dim; k++)
+                {
+                    const vector<T>& pk = input.params->param_grid[k];
+                    auto first  = pk.begin() + dom_starts(k);
+                    auto last   = first + ndom_pts(k);
+                    int l = std::lower_bound(first, last, cons_knots[c][k].front()) - pk.begin();  // first param >= front
+                    int h = std::upper_bound(first, last, cons_knots[c][k].back()) - pk.begin();   // first param > back
+                    if (l >= h)
+                    {
+                        empty = true;
+                        break;
+                    }
+                    lo[c * dom_dim + k] = l - dom_starts(k);
+                    hi[c * dom_dim + k] = h - dom_starts(k);
+                }
+                any[c] = !empty;
+            }
+
+            // visit the cells of the box of a constraint control point
+            auto for_box = [&](int c, auto&& f)
+            {
+                vector<int> ijk(dom_dim);
+                for (auto k = 1; k < dom_dim; k++)
+                    ijk[k] = lo[c * dom_dim + k];
+                while (true)
+                {
+                    long idx = 0;
+                    for (int k = dom_dim - 1; k >= 1; k--)
+                        idx = idx * ndom_pts(k) + ijk[k];
+                    f(idx);
+                    int k = 1;
+                    for (; k < dom_dim; k++)
+                    {
+                        if (++ijk[k] < hi[c * dom_dim + k])
+                            break;
+                        ijk[k] = lo[c * dom_dim + k];
+                    }
+                    if (k == dom_dim)
+                        break;
+                }
+            };
+
+            // CSR in two passes, constraints in ascending order
+            vector<size_t> counts(ncells + 1, 0);
+            for (auto c = 0; c < ncons; c++)
+                if (any[c])
+                    for_box(c, [&](long idx) { counts[idx + 1]++; });
+            for (size_t i = 0; i < ncells; i++)
+                counts[i + 1] += counts[i];
+            grid.offsets = counts;
+            grid.cols.resize(counts[ncells]);
+            for (auto c = 0; c < ncons; c++)
+                if (any[c])
+                    for_box(c, [&](long idx) { grid.cols[counts[idx]++] = c; });
+        }
+
+#endif  // MFA_ACTIVE_CONS_GRID
+
+        // constraint control points matrix of basis functions for the active constraint control points only
+        // same values as the corresponding columns of ConsCtrlPtMat
+        // Ncons is resized to ndom_pts.prod() x active.size()
+        // helper function for EncodeTensorLocalSeparable (see MFA_SPARSE_CONS in mfa.hpp)
+        void ConsCtrlPtMatActive(TensorIdx                        t_idx,          // tensor being decoded
+                                 const VectorXi&                  ndom_pts,       // number of relevant input points in each dim
+                                 const VectorXi&                  dom_starts,     // starting offsets of relevant input points in each dim
+                                 const vector<vector<vector<T>>>& cons_knots,     // local knots of constraint control points, from ConsLocalKnots
+                                 const vector<int>&               active,         // indices of active constraint control points
+                                 MatrixX<T>&                      Ncons,          // (output) matrix of constraint basis functions
+                                 const vector<MatrixX<T>>*        tables = NULL,  // (optional) 1-d basis tables from ConsBasisTables
+                                 const VectorXi*                  tab_starts = NULL) // starting offsets of input points of the tables
+        {
+            auto& t     = mfa_data.tmesh.tensor_prods[t_idx];                       // current tensor product
+            auto& tmesh = mfa_data.tmesh;
+
+            VolIterator dom_iter(ndom_pts, dom_starts, input.ndom_pts());           // iterator over input points
+            Ncons = MatrixX<T>::Zero(dom_iter.tot_iters(), active.size());
+
+            // whether the input point is within (p + 2) / 2 of tensor edge in some dim
+            auto keep_row = [&](const VectorXi& ijk) -> bool
+            {
+                for (auto k = 0; k < dom_dim; k++)
+                {
+                    if (ijk(k) <= tmesh.all_knot_param_idxs[k][t.knot_mins[k] + (mfa_data.p(k) + 2) / 2])
+                        return true;
+                    else if (ijk(k) >= tmesh.all_knot_param_idxs[k][t.knot_maxs[k] - (mfa_data.p(k) + 2) / 2])
+                        return true;
+                }
+                return false;
+            };
+
+            // basis function of the constraint control point at the input point
+            auto basis = [&](const vector<vector<T>>& loc_knots, const VectorXi& ijk) -> T
+            {
+                T N = mfa_data.OneBasisFun(0, input.params->param_grid[0][ijk(0)], loc_knots[0]);
+                for (auto k = 1; k < dom_dim; k++)
+                    N *= mfa_data.OneBasisFun(k, input.params->param_grid[k][ijk(k)], loc_knots[k]);
+                return N;
+            };
+
+#ifdef MFA_FACTOR_CONS
+
+            // same values (and same order of multiplication) as basis(), looked up in the precomputed 1-d tables
+            // (see MFA_FACTOR_CONS in mfa.hpp)
+            if (tables)
+            {
+                const vector<MatrixX<T>>&   tab = *tables;
+                const VectorXi&             ts  = *tab_starts;
+                VectorXi ijk(dom_dim);
+                for (auto j = 0; j < Ncons.rows(); j++)
+                {
+                    dom_iter.idx_ijk(j, ijk);
+                    if (!keep_row(ijk))
+                        continue;
+                    for (auto c = 0; c < Ncons.cols(); c++)
+                    {
+                        int col = active[c];
+                        T N = tab[0](ijk(0) - ts(0), col);
+                        for (auto k = 1; k < dom_dim; k++)
+                            N *= tab[k](ijk(k) - ts(k), col);
+                        Ncons(j, c) = N;
+                    }
+                }
+                return;
+            }
+
+#endif  // MFA_FACTOR_CONS
+
+#ifdef MFA_TBB
+
+            enumerable_thread_specific<VectorXi>    thread_dom_ijk(dom_dim);         // multidim index of domain point
+            parallel_for (blocked_range2d<size_t>(0, Ncons.rows(), 0, Ncons.cols()), [&] (blocked_range2d<size_t>& r)
+            {
+                VectorXi& ijk = thread_dom_ijk.local();
+                for (auto j = r.rows().begin(); j < r.rows().end(); j++)
+                {
+                    dom_iter.idx_ijk(j, ijk);
+                    if (!keep_row(ijk))
+                        continue;
+                    for (auto c = r.cols().begin(); c < r.cols().end(); c++)
+                        Ncons(j, c) = basis(cons_knots[active[c]], ijk);
+                }
+            });
+
+#else
+
+            VectorXi ijk(dom_dim);
+            for (auto j = 0; j < Ncons.rows(); j++)
+            {
+                dom_iter.idx_ijk(j, ijk);
+                if (!keep_row(ijk))
+                    continue;
+                for (auto c = 0; c < Ncons.cols(); c++)
+                    Ncons(j, c) = basis(cons_knots[active[c]], ijk);
+            }
+
+#endif
+        }
+
+#endif  // MFA_SPARSE_CONS
+
 #endif
 
         // encodes the control points for one tensor product of a tmesh
@@ -2691,6 +3314,11 @@ namespace mfa
 
             for (auto dim = 0; dim < dom_dim; dim++)                                                // for all domain dimensions
             {
+#ifdef MFA_CACHE_FREE
+                // fresh cache for each dim of each tensor solve (see MFA_CACHE_FREE in mfa.hpp)
+                free_cache.reset();
+                cur_free_cache = &free_cache;
+#endif
                 MatrixX<T> R(nin_pts(dim), pt_dim);                                                 // RHS for solving N * P = R
 
                 VolIterator     in_iter(nin_pts, in_starts, in_all_pts);                            // volume of current input points
@@ -2714,6 +3342,16 @@ namespace mfa
                 vector<vector<KnotIdx>> anchors;                                                        // corresponding anchors
                 VectorXi                ncurve_pts = ndom_pts;
                 vector<vector<vector<T>>> cons_knots;                                                   // local knots of constraint control points
+#ifdef MFA_SPARSE_CONS
+                vector<int>             active_cons;                                                    // constraint control points overlapping current curve
+                MatrixX<T>              Pcons_active;                                                   // corresponding rows of Pcons
+#endif
+#if defined(MFA_SPARSE_CONS) && defined(MFA_FACTOR_CONS)
+                vector<MatrixX<T>>      cons_tables;                                                    // 1-d constraint basis functions per dim
+#endif
+#if defined(MFA_SPARSE_CONS) && defined(MFA_ACTIVE_CONS_GRID)
+                ActiveConsGrid          cons_grid;                                                      // active constraint control points per dim-0 curve
+#endif
 
                 if (dim > 0)
                     cons_type = ConsType::MFA_NO_CONSTRAINT;
@@ -2731,6 +3369,11 @@ namespace mfa
 
                     // local knots of constraint control points, same for all curves of this tensor
                     ConsLocalKnots(anchors, cons_knots);
+#if defined(MFA_SPARSE_CONS) && defined(MFA_FACTOR_CONS)
+                    // 1-d basis functions of constraint control points, same for all curves of this tensor
+                    if (Pcons.rows())
+                        ConsBasisTables(ndom_pts, dom_starts, cons_knots, cons_tables);
+#endif
 
                     // number of input points in one curve
                     for (auto j = 0; j < dom_dim; j++)
@@ -2759,6 +3402,36 @@ namespace mfa
                     // (FreeCtrlPtCurve clamps the anchor in higher dims to the tensor for margin curves)
 
                     // fill Ncons
+#ifdef MFA_SPARSE_CONS
+                    // only the constraint control points whose support overlaps this curve (see MFA_SPARSE_CONS in mfa.hpp)
+                    if (dim == 0 && Pcons.rows())
+                    {
+                        double t1 = MPI_Wtime();
+#ifdef MFA_ACTIVE_CONS_GRID
+                        // active constraint control points looked up in a per-tensor grid (see MFA_ACTIVE_CONS_GRID in mfa.hpp)
+                        if (!cons_grid.valid)
+                            BuildActiveConsGrid(ncurve_pts, start_ijk, ndom_pts, dom_starts, cons_knots, cons_grid);
+                        long cell = cons_grid.cell(ncurve_pts, start_ijk);
+                        if (cell >= 0)
+                            active_cons.assign(cons_grid.cols.begin() + cons_grid.offsets[cell],
+                                               cons_grid.cols.begin() + cons_grid.offsets[cell + 1]);
+                        else
+#endif
+                        ActiveConsCols(ncurve_pts, start_ijk, cons_knots, active_cons);
+                        Pcons_active.resize(active_cons.size(), Pcons.cols());
+                        for (auto c = 0; c < active_cons.size(); c++)
+                            Pcons_active.row(c) = Pcons.row(active_cons[c]);
+#ifdef MFA_FACTOR_CONS
+                        ConsCtrlPtMatActive(t_idx, ncurve_pts, start_ijk, cons_knots, active_cons, Ncons, &cons_tables, &dom_starts);
+#else
+                        ConsCtrlPtMatActive(t_idx, ncurve_pts, start_ijk, cons_knots, active_cons, Ncons);
+#endif
+                        cons_time += (MPI_Wtime() - t1);
+                    }
+
+                    ComputeCtrlPtCurve(in_curve_iter, t_idx, dim, R, Q, Q1, Nfree, Ncons, dim == 0 ? Pcons_active : Pcons, P,
+                            cons_type, nin_pts, start_ijk, ncons, free_time, norm_time, solve_time);
+#else
                     if (dim == 0 && Pcons.rows())
                     {
                         double t1 = MPI_Wtime();
@@ -2770,6 +3443,7 @@ namespace mfa
 
                     ComputeCtrlPtCurve(in_curve_iter, t_idx, dim, R, Q, Q1, Nfree, Ncons, Pcons, P,
                             cons_type, nin_pts, start_ijk, ncons, free_time, norm_time, solve_time);
+#endif
 
                     // copy solution to one curve of output points
                     CurveIterator   out_curve_iter(out_slice_iter);                                 // one curve of the output points in the current dim
@@ -2792,6 +3466,11 @@ namespace mfa
                 in_starts   = VectorXi::Zero(dom_dim);                  // subvolume = full volume for later dims
                 in_all_pts  = nin_pts;
             }       // for all domain dimensions
+
+#ifdef MFA_CACHE_FREE
+            cur_free_cache = NULL;
+            free_cache.reset();
+#endif
 
             // copy final result back to tensor product
             if (dom_dim % 2 == 0)
@@ -6246,33 +6925,6 @@ namespace mfa
 
                 // append the tensor
                 int tensor_idx = tmesh.append_tensor(t.knot_mins, t.knot_maxs, t.level, t.parent_exists, t.parent);
-
-                // debug: check all spans before solving
-                // TODO: comment out once the code is debugged
-                mfa::NewKnots<T> nk(mfa_data, input);
-                if (!nk.CheckAllSpans())
-                    throw MFAError(fmt::format("AddNewTensors(): Error: failed checking all spans for input points\n"));
-
-                // debug: check all knot vs control point quantities
-                // TODO: comment out once the code is debugged
-                for (auto j = 0; j < tensor_prods.size(); j++)
-                    if (!tmesh.check_num_knots_ctrl_pts(j))
-                        throw MFAError(fmt::format("AddNewTensors(): number of knots and control points do not agree\n"));
-
-                // debug: confirm that all tensors will have at least p control points
-                // TODO: comment out once the code is debugged
-                for (auto i = 0; i < tensor_prods.size(); i++)
-                {
-                    if (!tmesh.check_num_ctrl_degree(i, 0))
-                    {
-                        auto& t = tensor_prods[i];
-                        fmt::print(stderr, "Error: AddNewTensors(): After appending, tensor tidx {} knot_mins [{}] knot_maxs [{}] level {} has fewer than p control points.\n",
-                                i, fmt::join(t.knot_mins, ","), fmt::join(t.knot_maxs, ","), t.level);
-                        fmt::print(stderr, "\nAddNewTensors(): T-mesh after appending tensor:\n");
-                        tmesh.print(false, false, false, false);
-                        abort();
-                    }
-                }
 
                 // solve for new control points
 
