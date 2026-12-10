@@ -88,8 +88,11 @@
 // each dim, control point ownership and local knots once per control point, and the 1-d basis functions once per
 // (control point, dim, point index); same control points, order, and arithmetic as VolPt_tmesh, so bitwise identical
 // spans with fewer than MFA_DECODE_BOX_MIN_PTS input points are decoded per point
+// also used by DecodePointSet for structured points without derivatives (eg, the final decode), which decodes tiles of
+// about MFA_DECODE_BOX_TILE_PTS points the same way
 #define MFA_DECODE_BOX
 #define MFA_DECODE_BOX_MIN_PTS 32
+#define MFA_DECODE_BOX_TILE_PTS 4096
 
 // unified dims solve use dense solver
 // #define MFA_DENSE

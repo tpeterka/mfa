@@ -392,6 +392,15 @@ namespace mfa
                 const   VectorXi&       derivs = VectorXi())    // derivative to take in each domain dim. (0 = value, 1 = 1st deriv, 2 = 2nd deriv, ...)
                                                                 // pass size-0 vector if unused
         {
+#if defined(MFA_OVERLAYS) && defined(MFA_DECODE_BOX) && !defined(MFA_KOKKOS)
+            // structured points: decode tiles of the grid with per-tile tables (see MFA_DECODE_BOX in mfa.hpp)
+            if (ps.is_structured() && 0 == derivs.size())
+            {
+                DecodeGridBox(ps.domain, min_dim, ps.params->param_grid, ps.ndom_pts());
+                return;
+            }
+#endif
+
 #ifdef MFA_TBB                                          // TBB version, faster (~3X) than serial
             // thread-local DecodeInfo
             // ref: https://www.threadingbuildingblocks.org/tutorial-intel-tbb-thread-local-storage
@@ -1929,6 +1938,68 @@ namespace mfa
                 out_pt /= B_sum;
             else
                 fmt::print(stderr, "WARNING: VolPt_tmesh(): B_sum = 0 when decoding param: [{}]\n", fmt::join(param, " "));
+        }
+
+        // decodes a structured grid of points with parameters param_grid, in tiles of points that are decoded with
+        // VolPt_tmesh_box (same result as VolPt_tmesh at each point)
+        // result row of point ijk is the linear index of ijk in the grid (dim 0 fastest); columns [min_dim, min_dim + dim)
+        void DecodeGridBox(
+                MatrixX<T>&                 result,                                 // (output) decoded points
+                int                         min_dim,                                // first column to write
+                const vector<vector<T>>&    param_grid,                             // parameters in each dim
+                const VectorXi&             ndom_pts)                               // number of points in each dim
+        {
+            // tile size: about MFA_DECODE_BOX_TILE_PTS points per tile
+            VectorXi tile_npts(dom_dim), ntiles(dom_dim);
+            int ts = std::max(1, (int)std::lround(std::pow((double)MFA_DECODE_BOX_TILE_PTS, 1.0 / dom_dim)));
+            for (auto i = 0; i < dom_dim; i++)
+            {
+                tile_npts(i)    = std::min(ts, (int)ndom_pts(i));
+                ntiles(i)       = (ndom_pts(i) + tile_npts(i) - 1) / tile_npts(i);
+            }
+            VolIterator tile_iter(ntiles);
+            VolIterator dom_iter(ndom_pts);
+            int         ncols = mfa_data.dim();
+
+            // decodes one tile
+            auto decode_tile = [&](size_t tile_idx, TmeshBox& box, VectorXi& tile_ijk, VectorXi& starts,
+                                   VectorXi& npts, VectorXi& param_ijk, VectorX<T>& param, VectorX<T>& cpt)
+            {
+                tile_iter.idx_ijk(tile_idx, tile_ijk);
+                for (auto i = 0; i < dom_dim; i++)
+                {
+                    starts(i)   = tile_ijk(i) * tile_npts(i);
+                    npts(i)     = std::min(tile_npts(i), (int)ndom_pts(i) - starts(i));
+                }
+                TmeshBoxSetup(box, param_grid, starts, npts);
+                VolIterator pt_iter(npts, starts, ndom_pts);
+                for (size_t n = 0; n < pt_iter.tot_iters(); n++)
+                {
+                    pt_iter.idx_ijk(n, param_ijk);
+                    for (auto i = 0; i < dom_dim; i++)
+                        param(i) = param_grid[i][param_ijk(i)];
+                    VolPt_tmesh_box(box, param_ijk, param, cpt);
+                    result.block(dom_iter.ijk_idx(param_ijk), min_dim, 1, ncols) = cpt.transpose();
+                }
+            };
+
+#ifdef MFA_TBB
+            enumerable_thread_specific<TmeshBox> thread_box;
+            parallel_for(blocked_range<size_t>(0, tile_iter.tot_iters()), [&](blocked_range<size_t>& r)
+            {
+                VectorXi    tile_ijk(dom_dim), starts(dom_dim), npts(dom_dim), param_ijk(dom_dim);
+                VectorX<T>  param(dom_dim), cpt(ncols);
+                TmeshBox&   box = thread_box.local();
+                for (size_t tile_idx = r.begin(); tile_idx < r.end(); tile_idx++)
+                    decode_tile(tile_idx, box, tile_ijk, starts, npts, param_ijk, param, cpt);
+            });
+#else
+            TmeshBox    box;
+            VectorXi    tile_ijk(dom_dim), starts(dom_dim), npts(dom_dim), param_ijk(dom_dim);
+            VectorX<T>  param(dom_dim), cpt(ncols);
+            for (size_t tile_idx = 0; tile_idx < tile_iter.tot_iters(); tile_idx++)
+                decode_tile(tile_idx, box, tile_ijk, starts, npts, param_ijk, param, cpt);
+#endif
         }
 
 #endif  // MFA_DECODE_BOX
