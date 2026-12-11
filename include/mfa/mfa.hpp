@@ -113,6 +113,7 @@
 // (normalized 2nd difference > MFA_EDGE_STEEP_FACTOR * err_limit near the edge, default factor 2),
 // up to MFA_EDGE_MAX_SHIFT parent knots
 #define MFA_EDGE_AVOID_GRADIENT
+#define MFA_EDGE_STEEP_FACTOR 4
 
 // adaptive refinement: move interior edges of new child tensors outward (within the parent) away from input points
 // where the current (parent level) model error is high (> MFA_EDGE_ERR_FACTOR * err_limit within p + 1 input points
